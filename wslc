@@ -10,8 +10,11 @@
 #                 `--volume ...`, `--mount type=bind,source=/host/dir,...`) is
 #                 transparently served over NFS instead of the default virtiofs
 #                 share, then the real `wslc` command is exec'd. Multiple binds
-#                 are handled; named volumes / tmpfs / non-dir sources pass
-#                 through untouched.
+#                 are handled; a host file is bound by its Windows path, and
+#                 named volumes / tmpfs pass through untouched. A few docker
+#                 options wslc lacks or reads differently (--init, -e NAME, ...)
+#                 get their docker meaning, for tools that run `docker run`
+#                 through a docker -> wslc shim (see run_wslc).
 #   start, restart
 #                 Bring back the NFS shares the containers use, then run the real
 #                 command. After WSL or the runtime VM restarts, a share's server
@@ -80,6 +83,8 @@ BASE_PORT="${WSLC_REMOTE_BASE_PORT:-12049}"
 LOOPBACK="127.0.0.1"
 LOCK_WAIT=60    # seconds to wait for another command using the same share
 HOLD_MAX=120    # seconds a starting container may keep its shares locked
+INIT_VOL="wslc-remote-init"     # guest volume holding docker-init, for `run --init`
+INIT_DIR="/.wslc-remote-init"   # where the container sees it
 
 # Resolve the Windows wslc CLI (PATH first, then the default install location).
 # Note wslc-remote installs itself as `wslc`, so we deliberately look for
@@ -694,7 +699,7 @@ rewrite_v_spec() {
   src="${spec%%:*}"; rest="${spec#*:}"
   [[ "$rest" == *:* ]] && opts="${rest#*:}" || opts=""         # opts follow the DST (second colon)
   case ",$opts," in *,ro,*) ro="ro" ;; esac
-  if nfsify_dir "$src" "$ro"; then REWRITE_SPEC="$NFSIFY_VOL:$rest"; else REWRITE_SPEC="$spec"; fi
+  if bind_host_path "$src" "$ro" -v; then REWRITE_SPEC="$BIND_SRC:$rest"; else REWRITE_SPEC="$spec"; fi
 }
 
 # Convert a `--mount` spec into an equivalent `-v` spec, stored in MOUNT_SPEC
@@ -715,8 +720,139 @@ mount_to_v() {
     esac
   done
   [[ -n "$dst" ]] || die "--mount missing destination/target: $spec"
-  if [[ "$type" == bind || -z "$type" ]] && nfsify_dir "$src" "$ro"; then src="$NFSIFY_VOL"; fi
+  if [[ "$type" == bind || -z "$type" ]] && bind_host_path "$src" "$ro" --mount; then src="$BIND_SRC"; fi
   if [[ -n "$ro" ]]; then MOUNT_SPEC="$src:$dst:ro"; else MOUNT_SPEC="$src:$dst"; fi
+}
+
+# ---------------------------------------------------------------------------
+# Docker compatibility. Tools that run `docker run ...` through a docker -> wslc
+# shim (e.g. an MCP server's CLI) use a few options wslc lacks or reads
+# differently. run_wslc gives them their docker meaning with these.
+
+# bind_host_path <src> <ro> <-v|--mount> : bind a host path the way docker does.
+# A directory is NFS-ified (see nfsify_dir). A file is bound by its Windows path,
+# which wslc.exe takes as it is (given the Linux path, it binds a new, empty
+# directory of that name on C: instead). A leading ~ is your home directory (an
+# MCP config passes it unexpanded). A missing -v source is created as a
+# directory if it's an absolute or ./ ../ path; any other missing source is an
+# error, as is a missing --mount source. Sets BIND_SRC, or returns 1 for a named
+# volume, so the caller keeps the original source.
+bind_host_path() {
+  local src="$1"
+  is_host_path "$src" || return 1
+  case "$src" in "~") src="$HOME" ;; "~/"*) src="$HOME/${src#"~/"}" ;; esac
+  if [[ ! -e "$src" && ! -L "$src" ]]; then
+    case "$3:$src" in
+      -v:/*|-v:./*|-v:../*) ;;
+      *) die "bind source path does not exist: $src" ;;
+    esac
+    log "creating bind source directory $src"
+    mkdir -p -- "$src" || die "cannot create bind source directory $src"
+  fi
+  if [[ -f "$src" ]]; then
+    win_path "$(readlink -f -- "$src")"; BIND_SRC="$WIN_PATH"; return 0
+  fi
+  [[ -d "$src" ]] || die "cannot bind $src: wslc binds only directories and regular files from WSL"
+  nfsify_dir "$src" "$2" || die "cannot open bind source directory $src"
+  BIND_SRC="$NFSIFY_VOL"
+}
+
+# win_path <path> : set WIN_PATH to the Windows path of a Linux path, for a file
+# wslc.exe opens itself (a /path would mean C:\path to it). A Windows path is kept.
+win_path() {
+  if [[ "$1" =~ ^([A-Za-z]:[\\/]|\\\\) ]]; then WIN_PATH="$1"; return 0; fi
+  WIN_PATH="$(wslpath -w "$(realpath -m -- "$1")")" && [[ -n "$WIN_PATH" ]] \
+    || die "cannot translate $1 to a Windows path"
+}
+
+# env_opt <NAME[=VALUE]> : set ENV_OPT to the option(s) that give the container
+# this variable as docker would. `-e NAME` takes NAME's value from our
+# environment, but wslc.exe reads the Windows one: NAME is passed on through
+# WSLENV, as is (any /p /l /u /w flags it had there are dropped), so the value
+# stays off the command line. The option is dropped when NAME isn't in our
+# environment (printenv: shell variables don't count); unlike docker, an ENV
+# the image sets for NAME then stays. Names Windows relies on (PATH, TEMP, ...)
+# are passed as NAME=VALUE instead, so wslc.exe keeps its own.
+env_opt() {
+  local name="$1" e w=""
+  local -a entries=()
+  ENV_OPT=(-e "$1")
+  [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 0
+  printenv "$name" >/dev/null || { ENV_OPT=(); return 0; }
+  case "${name^^}" in
+    PATH|PATHEXT|TEMP|TMP|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|USERPROFILE|APPDATA|LOCALAPPDATA|\
+    PROGRAMDATA|PROGRAMFILES|HOMEDRIVE|HOMEPATH|USERNAME|USERDOMAIN|COMPUTERNAME|OS|WSLENV|WSL_*)
+      ENV_OPT=(-e "$name=$(printenv "$name")"); return 0 ;;
+  esac
+  IFS=: read -ra entries <<<"${WSLENV:-}"
+  for e in ${entries[@]+"${entries[@]}"}; do
+    [[ -z "$e" || "${e%%/*}" == "$name" ]] || w+="${w:+:}$e"
+  done
+  export WSLENV="${w:+$w:}$name"
+}
+
+# unhex <hex> : set UNHEX to the bytes <hex> spells.
+unhex() {
+  local e="" i
+  for (( i=0; i<${#1}; i+=2 )); do e+="\\x${1:i:2}"; done
+  printf -v UNHEX '%b' "$e"
+}
+
+# init_entrypoint <image> <has-entrypoint 0|1> <entrypoint> [cmd...] : docker's
+# --init, which wslc lacks. Docker makes its docker-init (tini) the container's
+# PID 1, which reaps zombies and passes signals on (so `stop` doesn't wait out
+# its timeout), with the entrypoint and command as its arguments. Here the
+# runtime VM's own docker-init is copied into the guest volume $INIT_VOL, which
+# the caller mounts read-only at $INIT_DIR and makes the entrypoint. Sets
+# INIT_CMD to what follows the image: `--`, then the entrypoint and command docker
+# would run (the image's, unless --entrypoint or a command replace them; as in
+# docker, --entrypoint drops the image's command). The image must be present
+# (see prepull_image), and the caller hold the lifecycle barrier, so `volume
+# prune` can't remove $INIT_VOL before the container uses it.
+init_entrypoint() {
+  local image="$1" has_ep="$2" user_ep="$3" out line fmt ok=0
+  local -a ep=() cmd=()
+  shift 3
+  fmt='{{range .Config.Entrypoint}}@e{{printf "%x" .}}{{println}}{{end}}{{range .Config.Cmd}}@c{{printf "%x" .}}{{println}}{{end}}@end'
+  wslc_cli volume create --driver guest "$INIT_VOL" >/dev/null 2>&1 </dev/null || true
+  # shellcheck disable=SC2016  # expanded by the runtime VM's shell
+  out="$(session_run sh -c '
+    s="$(readlink -f /usr/bin/docker-init)" && [ -x "$s" ] || { echo "the runtime VM has no docker-init"; exit 1; }
+    d=/var/lib/docker/volumes/'"$INIT_VOL"'/_data
+    mkdir -p "$d" || exit 1
+    if [ "$(sha256sum <"$s")" != "$(sha256sum 2>/dev/null <"$d/docker-init")" ]; then
+      cp "$s" "$d/.docker-init.$$" && chmod 755 "$d/.docker-init.$$" && mv -f "$d/.docker-init.$$" "$d/docker-init" || exit 1
+    fi
+    exec docker image inspect --format "$1" "$2"' sh "$fmt" "$image" 2>&1)" \
+    || die "--init: ${out//$'\r'/}"
+  # One line per entrypoint (@e) and command (@c) word, hex-encoded so any word
+  # survives the trip; `@end` shows the output is complete.
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    case "$line" in
+      @end) ok=1 ;;
+      @e*)  unhex "${line#@e}"; ep+=("$UNHEX") ;;
+      @c*)  unhex "${line#@c}"; cmd+=("$UNHEX") ;;
+    esac
+  done <<<"$out"
+  [[ $ok -eq 1 ]] || die "--init: cannot read the entrypoint of $image: ${out//$'\r'/}"
+  if [[ $has_ep -eq 1 ]]; then
+    ep=(); cmd=()
+    [[ -z "$user_ep" ]] || ep=("$user_ep")
+  fi
+  [[ $# -eq 0 ]] || cmd=("$@")
+  [[ $(( ${#ep[@]} + ${#cmd[@]} )) -gt 0 ]] || die "--init: no command specified, and $image has none"
+  INIT_CMD=(-- ${ep[@]+"${ep[@]}"} ${cmd[@]+"${cmd[@]}"})
+}
+
+# log_cmd <args...> : log the real command, with -e values masked.
+log_cmd() {
+  local a prev="" s="wslc"
+  for a in "$@"; do
+    [[ ( "$prev" == -e || "$prev" == --env ) && "$a" == *=* ]] && a="${a%%=*}=***"
+    s+=" $a"; prev="$a"
+  done
+  log "$s"
 }
 
 # run_opt_takes_value <option> / run_opt_is_flag <option> : the `run`/`create`
@@ -757,12 +893,13 @@ prepull_image() {
 # run_wslc <run|create> <args...> : transparently NFS-ify host binds, then run wslc.
 # The binds are rewritten first; then the image is pulled if needed, and the
 # shares are set up holding their locks, which a keeper holds on until the
-# container runs (`run`) or exists (`create`).
+# container runs (`run`) or exists (`create`). --init, -e NAME, --env-file and
+# --cidfile get their docker meaning (see the docker compatibility section).
 run_wslc() {
   local sub="$1"; shift
   [[ $# -ge 1 ]] || die "usage: wslc $sub <wslc $sub args...>"
   ensure_state
-  local out=() a i image="" pull="" unknown=""
+  local out=() a i image="" pull="" unknown="" ep="" init=0
   SHARE_DIRS=() SHARE_ROS=() SHARE_KEYS=()
   while [[ $# -gt 0 ]]; do
     a="$1"
@@ -787,6 +924,19 @@ run_wslc() {
       --pull)             shift; [[ $# -gt 0 ]] || die "--pull requires an argument"
                           out+=(--pull "$1"); pull=$(( ${#out[@]} - 1 )) ;;
       --pull=*)           out+=(--pull "${a#*=}"); pull=$(( ${#out[@]} - 1 )) ;;
+      -e|--env)           shift; [[ $# -gt 0 ]] || die "$a requires an argument"
+                          env_opt "$1"; out+=(${ENV_OPT[@]+"${ENV_OPT[@]}"}) ;;
+      -e=*|--env=*)       env_opt "${a#*=}"; out+=(${ENV_OPT[@]+"${ENV_OPT[@]}"}) ;;
+      --env-file|--cidfile)
+                          shift; [[ $# -gt 0 ]] || die "$a requires an argument"
+                          win_path "$1"; out+=("$a" "$WIN_PATH") ;;
+      --env-file=*|--cidfile=*)
+                          win_path "${a#*=}"; out+=("${a%%=*}" "$WIN_PATH") ;;
+      --entrypoint)       shift; [[ $# -gt 0 ]] || die "$a requires an argument"
+                          out+=(--entrypoint "$1"); ep=$(( ${#out[@]} - 1 )) ;;
+      --entrypoint=*)     out+=(--entrypoint "${a#*=}"); ep=$(( ${#out[@]} - 1 )) ;;
+      --init|--init=true|--init=1) init=1 ;;
+      --init=false|--init=0) init=0 ;;
       --)                 shift; break ;;
       -*=*)               out+=("$a") ;;
       -*)                 out+=("$a")
@@ -803,30 +953,44 @@ run_wslc() {
   # the image: refuse rather than leave a later bind alone.
   if [[ -n "$unknown" ]]; then
     for a in "$@"; do
-      case "$a" in -v*|--volume*|--mount*|-[ditP]*v)
+      case "$a" in -v*|--volume*|--mount*|-[ditP]*v|--init*|--env*|--cidfile*)
         die "unknown option '$unknown', so wslc-remote can't tell where the image name is. If it takes a value, write it as '${unknown%%=*}=VALUE'." ;;
       esac
     done
   fi
   [[ $# -gt 0 ]] && { image="$1"; shift; }
+  if [[ $init -eq 1 ]]; then
+    [[ -z "$unknown" ]] || die "unknown option '$unknown', so wslc-remote can't tell which image --init is for. If it takes a value, write it as '${unknown%%=*}=VALUE'."
+    [[ -n "$image" ]] || die "--init needs an image"
+  fi
 
-  if [[ ${#SHARE_KEYS[@]} -gt 0 ]]; then
+  if [[ ${#SHARE_KEYS[@]} -gt 0 || $init -eq 1 ]]; then
     if [[ -n "$image" && -z "$unknown" ]]; then
       prepull_image "$image" "${pull:+${out[pull]}}"
       [[ -z "$pull" || "${out[pull]}" != always ]] || out[pull]=missing
     fi
-    lock_lifecycle shared "${SHARE_KEYS[@]}"
+    lock_lifecycle shared ${SHARE_KEYS[@]+"${SHARE_KEYS[@]}"}
     for i in "${!SHARE_KEYS[@]}"; do share "${SHARE_DIRS[i]}" "${SHARE_ROS[i]}" "${SHARE_KEYS[i]}"; done
-    warn_restart_policy ${out[@]+"${out[@]}"}
+    [[ ${#SHARE_KEYS[@]} -eq 0 ]] || warn_restart_policy ${out[@]+"${out[@]}"}
+    if [[ $init -eq 1 ]]; then
+      if [[ -n "$ep" ]]; then
+        init_entrypoint "$image" 1 "${out[ep]}" "$@"; out[ep]="$INIT_DIR/docker-init"
+      else
+        init_entrypoint "$image" 0 "" "$@"; out+=(--entrypoint "$INIT_DIR/docker-init")
+      fi
+      out+=(-v "$INIT_VOL:$INIT_DIR:ro")
+      set -- "${INIT_CMD[@]}"
+    fi
   fi
   [[ -z "$image" ]] || out+=("$image" "$@")
-  log "wslc ${WSLC_GLOBAL[*]+${WSLC_GLOBAL[*]} }$sub ${out[*]}"
-  if [[ ${#SHARE_KEYS[@]} -gt 0 ]]; then
+  log_cmd ${WSLC_GLOBAL[@]+"${WSLC_GLOBAL[@]}"} "$sub" "${out[@]}"
+  if [[ ${#SHARE_KEYS[@]} -gt 0 || $init -eq 1 ]]; then
     if [[ "$sub" == run ]]; then
-      # Until a container that wasn't running before runs with the shares.
-      local before
-      before="$(volume_users "${SHARE_KEYS[0]}")" || die "cannot list the runtime's containers"
-      hold_locks new_volume_user "${SHARE_KEYS[0]}" "${before//$'\n'/ }"
+      # Until a container that wasn't running before runs with the shares (or
+      # the init volume).
+      local before watch="${SHARE_KEYS[0]:-$INIT_VOL}"
+      before="$(volume_users "$watch")" || die "cannot list the runtime's containers"
+      hold_locks new_volume_user "$watch" "${before//$'\n'/ }"
     else
       hold_locks   # until `create` returns, so `volume prune` can't take the volumes first
     fi
@@ -1093,6 +1257,14 @@ check_deps() {
     _fail "runtime VM's stat lacks --cached=never, needed to check a share before (re)starting a container"
   fi
 
+  # Only `run --init` needs it, so its absence is a warning, not a failure.
+  # shellcheck disable=SC2016  # expanded by the runtime VM's shell
+  if session_run sh -c '[ -x "$(readlink -f /usr/bin/docker-init)" ]' >/dev/null 2>&1; then
+    _pass "runtime VM has docker-init (for run --init)"
+  else
+    printf '  \033[33mWARN\033[0m %s\n' "runtime VM has no /usr/bin/docker-init: 'run --init' won't work"
+  fi
+
   # The whole data path depends on the runtime VM reaching this distro over
   # 127.0.0.1. Test that capability directly instead of requiring a specific WSL
   # networking mode: serve a scratch directory and connect from the runtime VM.
@@ -1148,6 +1320,9 @@ Commands are handled as follows:
   run, create        Drop-in for 'wslc run'/'wslc create': every host bind mount
                      (-v /host:/ctr, --mount type=bind,...) is transparently
                      served over NFS instead of the slow default virtiofs share.
+                     As in docker: --init, file binds, '-e NAME' (from your
+                     environment), Linux paths for --env-file/--cidfile, and a
+                     missing -v source directory is created.
   start, restart     Bring back the NFS shares the containers use (gone after
                      WSL or the runtime VM restarted), then run the real command.
   exec               Same, so a command run in a container that kept running

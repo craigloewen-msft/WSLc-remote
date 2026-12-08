@@ -71,6 +71,18 @@ it all in that session (a share belongs to the session it was made in).
 `wslc volume remove` / `wslc volume prune` also tear down the matching NFS share. All other
 `volume` subcommands pass straight through.
 
+Some tools run `docker run ...` through a `docker` → `wslc` shim. For them, `run` and `create`
+also give these options their docker meaning:
+
+- `--init`: the runtime VM's `docker-init` (tini) runs as the container's PID 1, from a
+  read-only `wslc-remote-init` volume, so zombies are reaped and `stop` is quick.
+- `-v /path/to/file:/ctr`: a file is bound by its Windows path (wslc would otherwise bind a new,
+  empty directory on `C:`). A missing `-v` source directory is created.
+- `-e NAME`: the value comes from your environment, passed on through `WSLENV` so it stays off
+  the command line; an unset `NAME` is dropped. Values given as `-e NAME=VALUE` are masked in
+  wslc-remote's log line.
+- `--env-file`, `--cidfile`: Linux paths work.
+
 wslc-remote adds a few commands of its own, all `_`-prefixed so they can never collide with a
 current or future `wslc` subcommand: `wslc _check` and `wslc _help`, plus three for tools that
 mount the NFS export themselves (for example a container engine that drives its own `wslc`
