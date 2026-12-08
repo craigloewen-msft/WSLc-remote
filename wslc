@@ -894,6 +894,66 @@ prepull_image() {
   wslc_cli pull "$1" </dev/null >&2 || die "failed to pull $1"
 }
 
+# wants_help <run|exec> <args...> : --help or -? comes among the options, before
+# the image (run/create) or the container (exec); one after it belongs to the
+# container's command.
+wants_help() {
+  local kind="$1" a o skip=0
+  shift
+  for a in "$@"; do
+    if [[ $skip -eq 1 ]]; then skip=0; continue; fi
+    case "$a" in
+      --help|"-?") return 0 ;;
+      --)          return 1 ;;
+      -*=*)        ;;
+      -*)          o="$a"
+                   [[ "$a" =~ ^-[ditP]+[ehlmpuvw]$ ]] && o="-${a: -1}"
+                   if [[ "$kind" == exec ]]; then
+                     exec_opt_takes_value "$o" && skip=1
+                   else
+                     run_opt_takes_value "$o" && skip=1
+                   fi ;;
+      *)           return 1 ;;
+    esac
+  done
+  return 1
+}
+
+# show_help <run|create|exec> : wslc's own help for the command (which can't know
+# what wslc-remote adds), then what wslc-remote adds; exits with wslc's status.
+show_help() {
+  local rc=0
+  "$WSLC" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"} || rc=$?
+  case "$1" in
+    run|create) cat <<'EOF'
+
+wslc-remote (see 'wslc _help'):
+  Host directory binds (-v /dir:/ctr, --mount type=bind,...) are served over NFS.
+  As in docker, also:
+      --init                 Run docker-init (tini) as PID 1: it reaps zombies and
+                             passes signals on (--init=false to turn it off)
+  -v  --volume /file:/ctr    A host file is bound by its Windows path; a missing
+                             -v source directory is created
+  -e  --env NAME             NAME's value comes from your environment (dropped
+                             when NAME isn't set)
+      --env-file, --cidfile  Linux paths work
+EOF
+    ;;
+    exec) cat <<'EOF'
+
+wslc-remote (see 'wslc _help'):
+  The NFS shares the container uses are brought back first (e.g. after
+  'wsl --shutdown', which stops their servers but not the container).
+  As in docker, also:
+  -e  --env NAME             NAME's value comes from your environment (dropped
+                             when NAME isn't set)
+      --env-file             Linux paths work
+EOF
+    ;;
+  esac
+  exit $rc
+}
+
 # run_wslc <run|create> <args...> : transparently NFS-ify host binds, then run wslc.
 # The binds are rewritten first; then the image is pulled if needed, and the
 # shares are set up holding their locks, which a keeper holds on until the
@@ -902,6 +962,7 @@ prepull_image() {
 run_wslc() {
   local sub="$1"; shift
   [[ $# -ge 1 ]] || die "usage: wslc $sub <wslc $sub args...>"
+  wants_help run "$@" && show_help "$sub"
   ensure_state
   local out=() a i image="" pull="" unknown="" ep="" init=0
   SHARE_DIRS=() SHARE_ROS=() SHARE_KEYS=()
@@ -1131,6 +1192,7 @@ exec_opt_takes_value() {
 # -e NAME and --env-file get their docker meaning, as in run_wslc.
 handle_exec() {
   local key
+  wants_help exec "$@" && show_help exec
   exec_container "$@"
   if [[ -n "$EXEC_CTR" ]]; then
     ensure_state

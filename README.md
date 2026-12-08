@@ -83,6 +83,9 @@ also give these options their docker meaning:
   wslc-remote's log line. `exec` does the same.
 - `--env-file`, `--cidfile`: Linux paths work (`--env-file` in `exec` too).
 
+`wslc run --help`, `wslc create --help` and `wslc exec --help` list these after wslc's own help,
+which can't know about them.
+
 wslc-remote adds a few commands of its own, all `_`-prefixed so they can never collide with a
 current or future `wslc` subcommand: `wslc _check` and `wslc _help`, plus three for tools that
 mount the NFS export themselves (for example a container engine that drives its own `wslc`
