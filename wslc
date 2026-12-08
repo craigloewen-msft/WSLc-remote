@@ -361,6 +361,9 @@ proc_start() {
 # and a container that stays attached (`run` without -d, `start -a`) doesn't keep
 # its shares locked for its whole life. Each watch call runs without the locks
 # and gives up after 10s, so a stuck runtime session can't keep them forever.
+# The first one waits 2s, so the real command's wslc.exe starts first: one
+# started at the same moment made `run -i` fail, now and then, with
+# E_UNEXPECTED ("catastrophic failure").
 hold_locks() {
   local owner="$BASHPID" since
   since="$(proc_start "$owner")" || die "internal error: cannot read /proc/$owner/stat"
@@ -369,9 +372,10 @@ hold_locks() {
     (
       exec </dev/null >/dev/null 2>&1
       end=$((SECONDS + HOLD_MAX))
+      sleep 2
       while [[ $SECONDS -lt $end && "$(proc_start "$owner")" == "$since" ]]; do
         [[ $# -gt 0 ]] && ( unlock_lifecycle; SESSION_TIMEOUT=10 "$@" ) && break
-        sleep 0.25
+        sleep 0.5
       done
     ) &
   )
