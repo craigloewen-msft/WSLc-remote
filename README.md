@@ -56,15 +56,16 @@ wslc run -v $(pwd):/src:ro -v /home/me/data:/data --rm alpine sh
 # --mount works as well
 wslc run --mount type=bind,source=$(pwd),target=/work --rm alpine sh
 
-# after `wsl --shutdown` or a reboot, start/restart bring the container's shares back first
+# after `wsl --shutdown` or a reboot, start/restart/exec bring the container's shares back first
 wslc start my-container
+wslc exec -it my-container bash
 
 # everything else is forwarded straight to the real wslc
 wslc images
 wslc inspect my-container
 ```
 
-`wslc container run|create|start|restart` work the same way, and `wslc --session NAME ...` does
+`wslc container run|create|start|restart|exec` work the same way, and `wslc --session NAME ...` does
 it all in that session (a share belongs to the session it was made in).
 
 `wslc volume remove` / `wslc volume prune` also tear down the matching NFS share. All other
@@ -102,11 +103,15 @@ The container sees an ordinary bind mount. Traffic goes over NFS on `127.0.0.1` 
 localhost forwarding instead of virtiofs. Shares are reused across runs and torn down with their
 volume.
 
-The servers and mounts don't survive `wsl --shutdown` or a reboot, but containers and volumes
-do. So `start` and `restart` first look up the shares the containers use, restart their servers
-(on the same port when it's free) and mount them again. A container without shares starts right
-away. A share whose mount is gone under a *running* container is refused: stop the container,
-then start it.
+The NFS servers run in your distro, so `wsl --shutdown` or a reboot stops them; containers and
+volumes stay. `wsl --shutdown` doesn't stop the runtime VM either: running containers keep
+running, and whatever touches their shares waits (the mounts are `hard`) until the server is
+back. So `start`, `restart` and `exec` first look up the shares the containers use and restart
+their servers on the same port when it's free, which lets those mounts, and whatever waits on
+them, carry on. A mount that's gone (after a reboot) is mounted again. A container without
+shares starts right away. A mount that can't be brought back under a *running* container is
+refused: stop the container, then start it. This needs `wslc` in WSL: a `wslc.exe` run straight
+from Windows can't restart a server in a distro that isn't running.
 
 Commands that use the same share wait for each other (up to a minute); commands on different
 shares don't. Image pulls happen before that, and a starting container keeps its shares locked

@@ -17,17 +17,21 @@
 #                 command. After WSL or the runtime VM restarts, a share's server
 #                 and mount are gone, and the container would start on the
 #                 runtime VM's empty volume directory instead of the host's.
+#   exec          Same, before running the command in a running container:
+#                 `wsl --shutdown` stops this distro and the servers with it,
+#                 but not the runtime VM, so the container keeps running on a
+#                 mount whose server is gone, and the command would hang on it.
 #   volume        `remove`/`prune` also tear down (and reconcile) the matching
 #                 wslc-remote NFS share; every other volume subcommand passes
 #                 straight through to `wslc volume`.
-#   anything else Forwarded unchanged to `wslc` (inspect, images, logs, exec,
+#   anything else Forwarded unchanged to `wslc` (inspect, images, logs,
 #                 list, system, build, pull, ...). Plus wslc-remote-only verbs,
 #                 `_`-prefixed so they can never collide with a wslc
 #                 subcommand: `_check` (verify dependencies), `_help`, and
 #                 `_serve`/`_unserve`/`_served` (serve a folder over NFS without
 #                 mounting it, for tools that mount it in their own session).
 #
-# `wslc container run|create|start|restart` are handled the same way, and a
+# `wslc container run|create|start|restart|exec` are handled the same way, and a
 # `--session NAME` given before the command applies to all of it.
 #
 # Why: wslc runs containers in a *separate* VM, so a `-v` host bind crosses that
@@ -897,6 +901,53 @@ containers_running() {
   [[ -n "$out" && "$out" != *false* ]]
 }
 
+# ---------------------------------------------------------------------------
+# exec_opt_takes_value <option> : the `exec` options that take a value (wslc 3.0's
+# `wslc exec --help`); the others (-d -i -t) are flags.
+exec_opt_takes_value() {
+  case "$1" in -[euw]|--env|--env-file|--user|--workdir) return 0 ;; esac
+  return 1
+}
+
+# handle_exec <args...> : bring back the NFS shares the container uses, then run
+# the real `exec`. `wsl --shutdown` stops this distro, and the shares' servers
+# with it, but not the runtime VM: the container keeps running on a mount whose
+# server is gone, and the command would hang on it (a `hard` mount waits for the
+# server). Bringing the server back on its port lets the mount, and anything
+# already waiting on it, carry on. A container without shares is exec'd straight
+# away. The locks are let go before the real command, which may run for hours.
+handle_exec() {
+  local key
+  exec_container "$@"
+  if [[ -n "$EXEC_CTR" ]]; then
+    ensure_state
+    container_shares "$EXEC_CTR" || exit 1
+    if [[ ${#CTR_SHARES[@]} -gt 0 ]]; then
+      lock_lifecycle shared "${CTR_SHARES[@]}"
+      for key in "${CTR_SHARES[@]}"; do restore_share "$key"; done
+      unlock_lifecycle
+    fi
+  fi
+  exec_native
+}
+
+# exec_container <args...> : set EXEC_CTR to the container an `exec` runs in: the
+# first argument that is neither an option nor an option's value (empty if
+# there's none). The arguments themselves are passed on untouched.
+exec_container() {
+  EXEC_CTR=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --)   EXEC_CTR="${2:-}"; return 0 ;;
+      -*=*) ;;
+      # Combined short flags (-it, -itu USER): only the last may take a value.
+      -*)   if [[ "$1" =~ ^-[dit]*[euw]$ ]] || exec_opt_takes_value "$1"; then shift; fi ;;
+      *)    EXEC_CTR="$1"; return 0 ;;
+    esac
+    [[ $# -gt 0 ]] && shift
+  done
+}
+
 # handle_volume <volume subcommand> <args...> : a drop-in for `wslc volume` that
 # is aware of wslc-remote's NFS-backed shares. `remove`/`rm` of a tracked share
 # tears the whole share down (server + mount + state), and `prune` reconciles any
@@ -1055,12 +1106,14 @@ Commands are handled as follows:
                      served over NFS instead of the slow default virtiofs share.
   start, restart     Bring back the NFS shares the containers use (gone after
                      WSL or the runtime VM restarted), then run the real command.
+  exec               Same, so a command run in a container that kept running
+                     through 'wsl --shutdown' doesn't hang on its shares.
   volume             Drop-in for 'wslc volume': 'remove'/'prune' also tear down
                      the matching wslc-remote NFS share; all else passes through.
-  <anything else>    Forwarded unchanged to 'wslc' (inspect, images, logs, exec,
+  <anything else>    Forwarded unchanged to 'wslc' (inspect, images, logs,
                      ps/list, system, build, pull, help, --help, ...).
 
-'wslc container run|create|start|restart' are handled the same way, and
+'wslc container run|create|start|restart|exec' are handled the same way, and
 'wslc --session NAME ...' does all of it in that session.
 
 wslc-remote-only commands. They all start with '_' so they can never collide
@@ -1107,11 +1160,12 @@ while [[ $# -gt 0 ]]; do
 done
 cmd="${1:-}"; shift || true
 if [[ "$cmd" == container ]]; then
-  case "${1:-}" in run|create|start|restart) cmd="$1"; shift ;; esac
+  case "${1:-}" in run|create|start|restart|exec) cmd="$1"; shift ;; esac
 fi
 case "$cmd" in
   run|create)         run_wslc "$cmd" "$@" ;;
   start|restart)      handle_start "$cmd" "$@" ;;
+  exec)               handle_exec "$@" ;;
   volume)             handle_volume "$@" ;;
   _check)             check_deps "$@" ;;
   _serve)             serve_cmd "$@" ;;
