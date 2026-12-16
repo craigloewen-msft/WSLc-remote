@@ -767,9 +767,13 @@ win_path() {
 
 # env_opt <NAME[=VALUE]> : set ENV_OPT to the option(s) that give the container
 # this variable as docker would. `-e NAME` takes NAME's value from our
-# environment, but wslc.exe reads the Windows one: NAME is passed on through
-# WSLENV, as is (any /p /l /u /w flags it had there are dropped), so the value
-# stays off the command line. The option is dropped when NAME isn't in our
+# environment, but wslc.exe reads the Windows one, so NAME is passed on to it
+# through WSLENV, which keeps the value off the command line. It goes as is: a
+# NAME entry already in WSLENV loses its flags on purpose, because /p and /l
+# would hand the container a Windows path (C:\... or \\wsl.localhost\... instead
+# of /home/...), and /u would keep the value from wslc.exe altogether (/w
+# changes nothing here). Only the WSLENV of the wslc.exe this command runs is
+# changed, not your shell's. The option is dropped when NAME isn't in our
 # environment (printenv: shell variables don't count); unlike docker, an ENV
 # the image sets for NAME then stays. Names Windows relies on (PATH, TEMP, ...)
 # are passed as NAME=VALUE instead, so wslc.exe keeps its own.
@@ -1124,6 +1128,7 @@ exec_opt_takes_value() {
 # server). Bringing the server back on its port lets the mount, and anything
 # already waiting on it, carry on. A container without shares is exec'd straight
 # away. The locks are let go before the real command, which may run for hours.
+# -e NAME and --env-file get their docker meaning, as in run_wslc.
 handle_exec() {
   local key
   exec_container "$@"
@@ -1136,7 +1141,46 @@ handle_exec() {
       unlock_lifecycle
     fi
   fi
-  exec_native
+  exec_args "$@"
+  [[ $EXEC_TRANSLATED -eq 1 ]] || exec_native   # nothing to translate: as given
+  exec "$WSLC" ${WSLC_GLOBAL[@]+"${WSLC_GLOBAL[@]}"} exec ${EXEC_ARGS[@]+"${EXEC_ARGS[@]}"}
+}
+
+# exec_args <args...> : set EXEC_ARGS to the `exec` arguments with -e NAME and
+# --env-file given their docker meaning (see env_opt and win_path), and
+# EXEC_TRANSLATED to 1 if that changed the command (otherwise the exported WSLENV
+# is all wslc.exe needs). The container and its command are left alone.
+exec_args() {
+  local a i
+  EXEC_ARGS=() EXEC_TRANSLATED=0
+  while [[ $# -gt 0 ]]; do
+    a="$1"
+    # Combined short flags (-it, -ite NAME), or a short option's attached value.
+    if [[ "$a" =~ ^-[dit]+[diteuw]$ ]]; then
+      for (( i=1; i<${#a}-1; i++ )); do EXEC_ARGS+=("-${a:i:1}"); done
+      a="-${a: -1}"
+    elif [[ "$a" =~ ^-[euw][^=] ]]; then
+      set -- "${a:0:2}" "${a:2}" "${@:2}"; a="$1"
+    fi
+    case "$a" in
+      -e|--env)       shift; [[ $# -gt 0 ]] || die "$a requires an argument"
+                      env_opt "$1"; [[ "${ENV_OPT[*]-}" == "-e $1" ]] || EXEC_TRANSLATED=1
+                      EXEC_ARGS+=(${ENV_OPT[@]+"${ENV_OPT[@]}"}) ;;
+      -e=*|--env=*)   env_opt "${a#*=}"; EXEC_TRANSLATED=1; EXEC_ARGS+=(${ENV_OPT[@]+"${ENV_OPT[@]}"}) ;;
+      --env-file)     shift; [[ $# -gt 0 ]] || die "$a requires an argument"
+                      win_path "$1"; [[ "$WIN_PATH" == "$1" ]] || EXEC_TRANSLATED=1
+                      EXEC_ARGS+=("$a" "$WIN_PATH") ;;
+      --env-file=*)   win_path "${a#*=}"; EXEC_TRANSLATED=1; EXEC_ARGS+=(--env-file "$WIN_PATH") ;;
+      --)             EXEC_ARGS+=("$@"); return 0 ;;
+      -*=*)           EXEC_ARGS+=("$a") ;;
+      -*)             EXEC_ARGS+=("$a")
+                      if exec_opt_takes_value "$a"; then
+                        shift; [[ $# -gt 0 ]] || die "$a requires an argument"; EXEC_ARGS+=("$1")
+                      fi ;;
+      *)              EXEC_ARGS+=("$@"); return 0 ;;   # the container and its command
+    esac
+    shift
+  done
 }
 
 # exec_container <args...> : set EXEC_CTR to the container an `exec` runs in: the

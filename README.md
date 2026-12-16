@@ -80,8 +80,8 @@ also give these options their docker meaning:
   empty directory on `C:`). A missing `-v` source directory is created.
 - `-e NAME`: the value comes from your environment, passed on through `WSLENV` so it stays off
   the command line; an unset `NAME` is dropped. Values given as `-e NAME=VALUE` are masked in
-  wslc-remote's log line.
-- `--env-file`, `--cidfile`: Linux paths work.
+  wslc-remote's log line. `exec` does the same.
+- `--env-file`, `--cidfile`: Linux paths work (`--env-file` in `exec` too).
 
 wslc-remote adds a few commands of its own, all `_`-prefixed so they can never collide with a
 current or future `wslc` subcommand: `wslc _check` and `wslc _help`, plus three for tools that
