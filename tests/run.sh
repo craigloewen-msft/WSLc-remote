@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tests for wslc-remote's container lookup, lifecycle locks and argument
-# parsing, with tests/stub-wslc in place of wslc.exe: no WSL container runtime,
-# NFS server or network is used. Needs bash 4.4+ and flock (util-linux).
+# Tests for wslc-remote's container lookup, lifecycle locks, argument parsing
+# and docker compatibility, with tests/stub-wslc in place of wslc.exe: no WSL
+# container runtime, NFS server or network is used. Needs bash 4.4+ and flock
+# (util-linux).
 #
 #   bash tests/run.sh
 #
@@ -167,6 +168,36 @@ check "start with an untracked wslcr_ volume: refused, not run" "1 not run" \
 bash "$WSLC_REMOTE" exec corphan true 2>/dev/null; r=$?
 check "exec with an untracked wslcr_ volume: refused, not run" "1 not run" \
   "$r $(grep -q '^exec corphan true$' "$STUB_DIR/log" && echo run || echo 'not run')"
+
+echo "== docker compatibility: -e NAME, exec arguments, log masking"
+# env_opt <args> : ENV_OPT and the WSLENV it leaves, in a clean environment.
+envopt() { in_wslc "$1; env_opt $2; printf '%s|%s' \"\${ENV_OPT[*]-}\" \"\${WSLENV-}\""; }
+check "-e NAME, NAME set: passed through WSLENV" "-e FOO|FOO" "$(envopt 'export FOO=bar; unset WSLENV' FOO)"
+check "-e NAME, NAME unset: dropped" "|" "$(envopt 'unset FOO WSLENV' FOO)"
+check "-e NAME, a shell variable that isn't exported: dropped" "|" "$(envopt 'unset WSLENV; FOO=bar' FOO)"
+check "-e NAME already in WSLENV with flags: they're dropped, others kept" "-e FOO|BAR/u:FOO" \
+  "$(envopt 'export FOO=/home/x WSLENV=FOO/p:BAR/u' FOO)"
+check "-e NAME=VALUE: as given, WSLENV untouched" "-e FOO=1|X" "$(envopt 'export WSLENV=X' FOO=1)"
+check "-e PATH: passed as NAME=VALUE" "-e PATH=/usr/bin:/bin|" "$(envopt 'export PATH=/usr/bin:/bin; unset WSLENV' PATH)"
+check "exec arguments: -e NAME and combined flags" "-i -t -e FOO -w /w c0 sh -c x" \
+  "$(in_wslc "export FOO=1; exec_args -it -e FOO -w /w c0 sh -c x; printf %s \"\${EXEC_ARGS[*]}\"")"
+check "exec arguments: -e NAME unset dropped, attached -eNAME split" "-e FOO c0 true" \
+  "$(in_wslc "export FOO=1; unset BAR; exec_args -e BAR -eFOO c0 true; printf %s \"\${EXEC_ARGS[*]}\"")"
+check "exec arguments: options after the container are its own" "c0 sh -e BAR" \
+  "$(in_wslc "unset BAR; exec_args c0 sh -e BAR; printf %s \"\${EXEC_ARGS[*]}\"")"
+out="$(in_wslc 'log_cmd run -e A=s3cret -e B alpine' 2>&1)"
+check "log line: -e values masked" "yes" "$([[ "$out" == *"-e A=***"* && "$out" != *s3cret* ]] && echo yes || echo no)"
+: >"$STUB_DIR/log"
+FOO=bar bash "$WSLC_REMOTE" exec -e FOO c0 true
+check "exec -e NAME, whole command: NAME reaches wslc.exe through WSLENV" "exec -e FOO c0 true|yes" \
+  "$(tail -1 "$STUB_DIR/log")|$(grep -qE '(^|:)FOO$' "$STUB_DIR/wslenv" && echo yes || echo no)"
+
+: >"$STUB_DIR/log"
+out="$(bash "$WSLC_REMOTE" run -v "$T/nohelp:/x" --help 2>/dev/null)"
+check "run --help: wslc's help, then wslc-remote's options; nothing else done" "run -v $T/nohelp:/x --help|yes|no dir" \
+  "$(tail -1 "$STUB_DIR/log")|$([[ "$out" == *"--init "* ]] && echo yes || echo no)|$([[ -e "$T/nohelp" ]] && echo dir || echo 'no dir')"
+out="$(bash "$WSLC_REMOTE" run --rm alpine echo --help 2>/dev/null)"
+check "a --help after the image is the container's" "no" "$([[ "$out" == *wslc-remote* ]] && echo yes || echo no)"
 
 echo
 echo "$pass passed, $fail failed"

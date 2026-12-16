@@ -8,10 +8,12 @@
 #   users/<volume>    ids of the running containers that use the volume
 #   fail-inspect      if present, `docker inspect` fails with another error
 # Every other call (start, exec, restart, volume ...) succeeds and prints nothing.
+# The WSLENV each call got is written to $STUB_DIR/wslenv.
 set -u
 line=""
 for a in "$@"; do line+="${line:+ }$(printf '%q' "$a")"; done
 echo "$line" >>"$STUB_DIR/log"
+printf '%s\n' "${WSLENV-}" >"$STUB_DIR/wslenv"
 
 args=("$@")
 [[ "${args[0]:-}" == --session ]] && args=("${args[@]:2}")
