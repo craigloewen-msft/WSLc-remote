@@ -840,20 +840,12 @@ new_volume_user() {
 # containers use, then run the real command. A container that uses none starts
 # straight away, without locking; otherwise only its shares are locked.
 handle_start() {
-  local sub="$1" a skip=0 key
-  local -a ids=()
+  local sub="$1" key
   shift
-  for a in "$@"; do
-    if [[ $skip -eq 1 ]]; then skip=0; continue; fi
-    case "$a" in
-      -s|--signal|-t|--timeout) [[ "$sub" == restart ]] && skip=1 ;;
-      -*) ;;
-      *)  ids+=("$a") ;;
-    esac
-  done
-  [[ ${#ids[@]} -gt 0 ]] || exec_native
+  start_ids "$sub" "$@"
+  [[ ${#START_IDS[@]} -gt 0 ]] || exec_native
   ensure_state
-  container_shares "${ids[@]}" || exit 1
+  container_shares "${START_IDS[@]}" || exit 1
   [[ ${#CTR_SHARES[@]} -gt 0 ]] || exec_native
   lock_lifecycle shared "${CTR_SHARES[@]}"
   for key in "${CTR_SHARES[@]}"; do restore_share "$key"; done
@@ -863,6 +855,34 @@ handle_start() {
     hold_locks   # until `restart` returns: it stops the containers, then starts them
   fi
   exec_native
+}
+
+# start_opt_takes_value <start|restart> <option> : the options of `start` and
+# `restart` that take a value (wslc 3.0's `wslc start --help`, `wslc restart
+# --help`; `start` has none). Keep it in step with wslc: a value it misses
+# would be taken for a container, inspected, and the command refused.
+start_opt_takes_value() {
+  case "$1:$2" in
+    restart:-s|restart:--signal|restart:-t|restart:--time|restart:--timeout) return 0 ;;
+  esac
+  return 1
+}
+
+# start_ids <start|restart> <args...> : set START_IDS to the containers named:
+# the arguments that are neither options nor an option's value.
+start_ids() {
+  local sub="$1"
+  shift
+  START_IDS=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --)   shift; START_IDS+=("$@"); return 0 ;;
+      -*=*) ;;
+      -*)   if start_opt_takes_value "$sub" "$1"; then shift; fi ;;
+      *)    START_IDS+=("$1") ;;
+    esac
+    [[ $# -gt 0 ]] && shift
+  done
 }
 
 # container_shares <container...> : set CTR_SHARES to the wslc-remote shares
