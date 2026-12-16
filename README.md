@@ -132,6 +132,15 @@ rm -f ~/.local/state/wslc-remote/shares/<volume>.* ~/.local/state/wslc-remote/<v
 
 Each server's log is `~/.local/state/wslc-remote/<volume>.log`.
 
+## Tests
+
+`bash tests/run.sh` checks how containers' shares are found, the lifecycle locks and the
+`start`/`restart`/`exec` argument parsing, with a stub in place of `wslc.exe`
+(`tests/stub-wslc`). It needs no container runtime.
+
+`tests/restart-repro.ps1` runs the real thing from PowerShell: a container with a share, then
+`wsl --shutdown`, then `wslc start`. It shuts down every running WSL distro.
+
 ## Configuration
 
 | Variable | Default | |

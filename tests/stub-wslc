@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# A stand-in for wslc.exe in tests/run.sh. It logs each call to $STUB_DIR/log
+# (arguments %q-quoted) and answers the runtime queries wslc-remote makes from
+# fixtures in $STUB_DIR:
+#   containers/<id>   the container's volume names, one per line
+#                     (no file: "No such container")
+#   running/<id>      "true" or "false" for {{.State.Running}} (default: true)
+#   users/<volume>    ids of the running containers that use the volume
+#   fail-inspect      if present, `docker inspect` fails with another error
+# Every other call (start, exec, restart, volume ...) succeeds and prints nothing.
+set -u
+line=""
+for a in "$@"; do line+="${line:+ }$(printf '%q' "$a")"; done
+echo "$line" >>"$STUB_DIR/log"
+
+args=("$@")
+[[ "${args[0]:-}" == --session ]] && args=("${args[@]:2}")
+[[ "${args[*]:0:3}" == "system session run" ]] || exit 0
+set -- "${args[@]:3}"
+
+if [[ "${1:-} ${2:-}" == "docker inspect" ]]; then
+  [[ -e "$STUB_DIR/fail-inspect" ]] && { echo "error during connect: (stub)" >&2; exit 1; }
+  shift 2
+  fmt="" rc=0
+  ids=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --type)   shift 2 ;;
+      --format) fmt="$2"; shift 2 ;;
+      *)        ids+=("$1"); shift ;;
+    esac
+  done
+  for id in "${ids[@]}"; do
+    if [[ ! -f "$STUB_DIR/containers/$id" ]]; then
+      echo "Error: No such container: $id" >&2; rc=1; continue
+    fi
+    if [[ "$fmt" == *State.Running* ]]; then
+      cat "$STUB_DIR/running/$id" 2>/dev/null || echo true
+    else
+      cat "$STUB_DIR/containers/$id"
+    fi
+  done
+  exit "$rc"
+fi
+
+if [[ "${1:-} ${2:-}" == "docker ps" ]]; then
+  vol=""
+  for a in "$@"; do [[ "$a" == volume=* ]] && vol="${a#volume=}"; done
+  [[ -n "$vol" ]] && cat "$STUB_DIR/users/$vol" 2>/dev/null
+  exit 0
+fi
+exit 0

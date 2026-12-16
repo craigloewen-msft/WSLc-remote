@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Tests for wslc-remote's container lookup, lifecycle locks and argument
+# parsing, with tests/stub-wslc in place of wslc.exe: no WSL container runtime,
+# NFS server or network is used. Needs bash 4.4+ and flock (util-linux).
+#
+#   bash tests/run.sh
+#
+# Restoring a share itself (unfsd, NFS mount) needs a real setup: see
+# tests/restart-repro.ps1.
+set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WSLC_REMOTE="$HERE/../wslc"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+export WSLC="$HERE/stub-wslc" STUB_DIR="$T/stub" WSLC_REMOTE_STATE="$T/state"
+mkdir -p "$STUB_DIR/containers" "$STUB_DIR/running" "$STUB_DIR/users"
+: >"$STUB_DIR/log"
+
+pass=0 fail=0
+ok()  { pass=$((pass+1)); printf 'ok    %s\n' "$1"; }
+bad() { fail=$((fail+1)); printf 'FAIL  %s\n' "$1"; shift; local l; for l in "$@"; do printf '      %s\n' "$l"; done; }
+# check <name> <want> <got>
+check() { if [[ "$3" == "$2" ]]; then ok "$1"; else bad "$1" "want: $2" "got:  $3"; fi; }
+# in_wslc <code> : run <code> in a subshell that has sourced wslc-remote (which
+# only defines its functions when sourced).
+in_wslc() { ( source "$WSLC_REMOTE"; set +e; eval "$1" ); }
+# lock_free <key> : no process holds the share's lock.
+lock_free() { flock -n "$WSLC_REMOTE_STATE/shares/$1.lock" true; }
+# wait_free <key> <seconds> : wait until the share's lock is free.
+wait_free() { local i; for (( i=0; i<$2*10; i++ )); do lock_free "$1" && return 0; sleep 0.1; done; return 1; }
+q() { local a s=""; for a in "$@"; do s+="${s:+ }$(printf '%q' "$a")"; done; printf '%s' "$s"; }
+
+echo "== exec: which argument is the container"
+t_exec() { check "exec $1" "$2" "$(in_wslc "exec_container $1; printf %s \"\$EXEC_CTR\"")"; }
+t_exec "c1 ls"                          c1
+t_exec "-it c1 sh -c 'echo hi'"         c1
+t_exec "-e A=1 -w /w c1 ls"             c1
+t_exec "--env A -u root c1 id"          c1
+t_exec "-itu root c1 id"                c1
+t_exec "-eA=1 c1 ls"                    c1
+t_exec "--user=0 --workdir=/w c1 ls"    c1
+t_exec "--env-file e.env c1 ls"         c1
+t_exec "-d -- c1 ls"                    c1
+t_exec "-i"                             ""
+
+echo "== start/restart: which arguments are containers"
+t_start() { check "$1" "$2" "$(in_wslc "start_ids $1; printf %s \"\${START_IDS[*]-}\"")"; }
+t_start "start c1"                      c1
+t_start "start -a -i c1"                c1
+t_start "restart -t 5 -s KILL c1 c2"    "c1 c2"
+t_start "restart --time=5 c1"           c1
+t_start "restart --timeout 5 c1"        c1
+t_start "start -- c1"                   c1
+t_start "start -a"                      ""
+
+echo "== container_shares"
+mkdir -p "$WSLC_REMOTE_STATE/shares"
+touch "$WSLC_REMOTE_STATE/shares/wslcr_aaaaaaaaaaaa.env" "$WSLC_REMOTE_STATE/shares/wslcr_cccccccccccc.env"
+printf 'wslcr_aaaaaaaaaaaa\nnamed-vol\n'          >"$STUB_DIR/containers/c1"
+printf 'wslcr_aaaaaaaaaaaa\nwslcr_cccccccccccc\n' >"$STUB_DIR/containers/c2"
+printf 'named-vol\n'                              >"$STUB_DIR/containers/c0"
+printf 'wslcr_bbbbbbbbbbbb\n'                     >"$STUB_DIR/containers/corphan"
+shares() { in_wslc "container_shares $1 2>/dev/null; echo \"rc=\$? shares=\${CTR_SHARES[*]-} ids=\${CTR_IDS[*]-}\""; }
+check "tracked shares, once each; other volumes and a missing container skipped" \
+  "rc=0 shares=wslcr_aaaaaaaaaaaa wslcr_cccccccccccc ids=c1 c2" "$(shares "c1 c2 gone")"
+check "a container without shares" "rc=0 shares= ids=c0" "$(shares c0)"
+check "an untracked wslcr_ volume is refused" "rc=1" "$(shares corphan | cut -d' ' -f1)"
+touch "$STUB_DIR/fail-inspect"
+check "an inspect error other than 'No such container' is refused" "rc=1" "$(shares c1 | cut -d' ' -f1)"
+rm -f "$STUB_DIR/fail-inspect"
+
+echo "== lifecycle locks"
+# Two commands taking the same two shares in opposite order: sorted, so no deadlock.
+s=$SECONDS
+( in_wslc 'LOCK_WAIT=10; lock_lifecycle shared kb ka; sleep 1' ) 2>/dev/null & p1=$!
+( in_wslc 'LOCK_WAIT=10; lock_lifecycle shared ka kb; sleep 1' ) 2>/dev/null & p2=$!
+wait $p1; r1=$?; wait $p2; r2=$?
+check "opposite order: both get the locks, one after the other" "0 0 short" \
+  "$r1 $r2 $( (( SECONDS - s < 5 )) && echo short || echo long)"
+# Different shares don't wait for each other.
+( in_wslc 'lock_lifecycle shared k1; sleep 6' ) & p1=$!
+sleep 0.5; s=$SECONDS
+in_wslc 'lock_lifecycle shared k2'; r=$?
+check "a different share doesn't wait" "0 short" "$r $( (( SECONDS - s < 2 )) && echo short || echo long)"
+# The same share does, and says what it waits for after a short silent wait.
+out="$(in_wslc 'LOCK_WAIT=1; lock_lifecycle shared k1' 2>&1)"; r=$?
+check "the same share waits, then gives up after LOCK_WAIT" "1 yes" \
+  "$r $([[ "$out" == *"waiting for another command using share 'k1'"* && "$out" == *"gave up after 1s"* ]] && echo yes || echo no)"
+wait $p1
+# `volume prune` takes the barrier exclusively: shared users wait for it.
+( in_wslc 'lock_lifecycle exclusive; sleep 2' ) & p1=$!
+sleep 0.3; s=$SECONDS
+in_wslc 'LOCK_WAIT=10; lock_lifecycle shared k3' 2>/dev/null; r=$?
+check "a share waits while the barrier is held exclusively" "0 waited" \
+  "$r $( (( SECONDS - s >= 1 )) && echo waited || echo "didn't wait")"
+wait $p1
+
+echo "== hold_locks"
+# The keeper holds the locks after the caller drops its own copies, and lets go
+# once the watch succeeds. The caller (which then execs the real command) keeps
+# no lock file open, and neither does the watch (where wslc.exe runs).
+rm -f "$T/go"
+( in_wslc "lock_lifecycle shared kh
+  w() { ls -l /proc/\$BASHPID/fd | grep -c '\.lock\$' >\"$T/watch-fds\"; [[ -e \"$T/go\" ]]; }
+  hold_locks w
+  ls -l /proc/\$BASHPID/fd | grep -c '\.lock\$' >\"$T/owner-fds\"
+  sleep 15" ) & owner=$!
+sleep 1
+if lock_free kh; then bad "the keeper holds the lock after the caller let go"; else ok "the keeper holds the lock after the caller let go"; fi
+check "the caller keeps no lock file open" 0 "$(cat "$T/owner-fds" 2>/dev/null)"
+touch "$T/go"
+if wait_free kh 5; then ok "released once the watch succeeds"; else bad "released once the watch succeeds"; fi
+check "the watch runs without the locks" 0 "$(cat "$T/watch-fds" 2>/dev/null)"
+kill $owner 2>/dev/null; wait $owner 2>/dev/null
+# ... or when the caller (the real command, by then) exits.
+( in_wslc 'lock_lifecycle shared ke; w() { false; }; hold_locks w; sleep 3' ) & owner=$!
+sleep 1
+if lock_free ke; then bad "held while the caller runs"; else ok "held while the caller runs"; fi
+wait $owner
+if wait_free ke 5; then ok "released once the caller exits"; else bad "released once the caller exits"; fi
+# ... or after HOLD_MAX seconds at most.
+( in_wslc 'HOLD_MAX=3; lock_lifecycle shared km; w() { false; }; hold_locks w; sleep 15' ) & owner=$!
+sleep 1
+if wait_free km 6; then ok "released after HOLD_MAX"; else bad "released after HOLD_MAX"; fi
+kill $owner 2>/dev/null; wait $owner 2>/dev/null
+
+echo "== dispatch (whole command, stub wslc)"
+export WSLC_REMOTE_STATE="$T/state-dispatch"
+mkdir -p "$WSLC_REMOTE_STATE/shares"
+: >"$STUB_DIR/log"
+bash "$WSLC_REMOTE" start c0; r=$?
+check "start without shares: the real command, unchanged" "0 start c0" "$r $(tail -1 "$STUB_DIR/log")"
+check "start without shares: no lock taken" "no lock" \
+  "$([[ -e "$WSLC_REMOTE_STATE/shares/.lifecycle.lock" ]] && echo locked || echo "no lock")"
+: >"$STUB_DIR/log"
+bash "$WSLC_REMOTE" exec -it -e 'A=1 2' c0 sh -c 'echo "a b"'
+check "exec: arguments passed on as given" "$(q exec -it -e 'A=1 2' c0 sh -c 'echo "a b"')" "$(tail -1 "$STUB_DIR/log")"
+check "exec: the container is inspected" "yes" "$(grep -q 'docker inspect .* c0$' "$STUB_DIR/log" && echo yes || echo no)"
+: >"$STUB_DIR/log"
+bash "$WSLC_REMOTE" container exec c0 true
+check "container exec: handled the same way" "container exec c0 true" "$(tail -1 "$STUB_DIR/log")"
+: >"$STUB_DIR/log"
+bash "$WSLC_REMOTE" --session s1 restart -t 5 c0
+check "--session restart -t 5: c0 inspected in that session, '5' not" "yes" \
+  "$(grep -q '^--session s1 system session run docker inspect .* c0$' "$STUB_DIR/log" && ! grep -q 'inspect .* 5$' "$STUB_DIR/log" && echo yes || echo no)"
+check "--session restart -t 5: the real command, unchanged" "--session s1 restart -t 5 c0" "$(tail -1 "$STUB_DIR/log")"
+touch "$WSLC_REMOTE_STATE/shares/wslcr_aaaaaaaaaaaa.env"
+: >"$STUB_DIR/log"
+bash "$WSLC_REMOTE" start corphan 2>/dev/null; r=$?
+check "start with an untracked wslcr_ volume: refused, not run" "1 not run" \
+  "$r $(grep -q '^start corphan$' "$STUB_DIR/log" && echo run || echo 'not run')"
+: >"$STUB_DIR/log"
+bash "$WSLC_REMOTE" exec corphan true 2>/dev/null; r=$?
+check "exec with an untracked wslcr_ volume: refused, not run" "1 not run" \
+  "$r $(grep -q '^exec corphan true$' "$STUB_DIR/log" && echo run || echo 'not run')"
+
+echo
+echo "$pass passed, $fail failed"
+[[ $fail -eq 0 ]]

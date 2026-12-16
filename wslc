@@ -1173,6 +1173,9 @@ Examples:
 EOF
 }
 
+# Sourced (by tests/run.sh): only define the functions above.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
 ORIG_ARGS=("$@")
 exec_native() { exec "$WSLC" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}; }
 while [[ $# -gt 0 ]]; do
