@@ -770,9 +770,12 @@ run_wslc() {
     if [[ "$a" =~ ^-[ditP]+[ditPehlmpuvw]$ ]]; then
       for (( i=1; i<${#a}-1; i++ )); do out+=("-${a:i:1}"); done
       a="-${a: -1}"
-    # A short option's value may be attached: -v/src:/dst, -eNAME=VALUE.
-    elif [[ "$a" =~ ^-[ehlmpuvw][^=] ]]; then
-      set -- "${a:0:2}" "${a:2}" "${@:2}"; a="$1"
+    # A short option's value may be attached, after flags too, as wslc 3.1+
+    # and docker accept: -v/src:/dst, -dv/src:/dst, -eNAME=VALUE, -v=SPEC (a
+    # single `=` is dropped). Split, so it reads the same to wslc 3.0.
+    elif [[ "$a" =~ ^-([ditP]*)([ehlmpuvw])=?(.+)$ ]]; then
+      for (( i=0; i<${#BASH_REMATCH[1]}; i++ )); do out+=("-${BASH_REMATCH[1]:i:1}"); done
+      set -- "-${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${@:2}"; a="$1"
     fi
     case "$a" in
       -v|--volume)        shift; [[ $# -gt 0 ]] || die "$a requires an argument"

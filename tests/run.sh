@@ -136,6 +136,16 @@ check "start without shares: no lock taken" "no lock" \
 bash "$WSLC_REMOTE" exec -it -e 'A=1 2' c0 sh -c 'echo "a b"'
 check "exec: arguments passed on as given" "$(q exec -it -e 'A=1 2' c0 sh -c 'echo "a b"')" "$(tail -1 "$STUB_DIR/log")"
 check "exec: the container is inspected" "yes" "$(grep -q 'docker inspect .* c0$' "$STUB_DIR/log" && echo yes || echo no)"
+# run/create: short options as wslc 3.0 and 3.1+ accept them, passed on split.
+t_run() { : >"$STUB_DIR/log"; bash "$WSLC_REMOTE" run "$@" 2>/dev/null; tail -1 "$STUB_DIR/log"; }
+check "run: a value attached after flags (-dv), as wslc 3.1 accepts" "run -d -v vol1:/w alpine true" \
+  "$(t_run -dvvol1:/w alpine true)"
+check "run: attached values (-p8080:80, -e=A=1, -dv=SPEC)" "run -p 8080:80 -e A=1 -d -v vol1:/w alpine true" \
+  "$(t_run -p8080:80 -e=A=1 -dv=vol1:/w alpine true)"
+check "run: combined flags, value in the next argument (-itv SPEC)" "run -i -t -v vol1:/w alpine true" \
+  "$(t_run -itv vol1:/w alpine true)"
+check "run: options after the image are the container's" "run alpine echo -dv/x:/y" \
+  "$(t_run alpine echo -dv/x:/y)"
 : >"$STUB_DIR/log"
 bash "$WSLC_REMOTE" container exec c0 true
 check "container exec: handled the same way" "container exec c0 true" "$(tail -1 "$STUB_DIR/log")"
