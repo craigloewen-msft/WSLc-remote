@@ -113,6 +113,11 @@ shares starts right away. A mount that can't be brought back under a *running* c
 refused: stop the container, then start it. This needs `wslc` in WSL: a `wslc.exe` run straight
 from Windows can't restart a server in a distro that isn't running.
 
+Containers with a restart policy (`--restart always`, `unless-stopped`, `on-failure`) are
+restarted by wslc 3.1+ itself when their session starts again, after a reboot for example. That
+doesn't go through wslc-remote, so they run on an empty directory instead of your files until you
+`wslc stop` and `wslc start` them; `run` and `create` warn about it.
+
 Commands that use the same share wait for each other (up to a minute); commands on different
 shares don't. Image pulls happen before that, and a starting container keeps its shares locked
 only until it runs. `wslc volume prune` waits for all of them.

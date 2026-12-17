@@ -146,6 +146,10 @@ check "run: combined flags, value in the next argument (-itv SPEC)" "run -i -t -
   "$(t_run -itv vol1:/w alpine true)"
 check "run: options after the image are the container's" "run alpine echo -dv/x:/y" \
   "$(t_run alpine echo -dv/x:/y)"
+# A restart policy on a container with shares gets a warning (called for those only).
+rp() { in_wslc "warn_restart_policy $1" 2>&1 | grep -c 'restarts this container by itself'; }
+check "restart policy: --restart always / --restart=on-failure:3 warn" "1 1" "$(rp '-d --restart always') $(rp '--restart=on-failure:3')"
+check "restart policy: --restart no, or none, don't" "0 0" "$(rp '--restart=no') $(rp '-d --rm')"
 : >"$STUB_DIR/log"
 bash "$WSLC_REMOTE" container exec c0 true
 check "container exec: handled the same way" "container exec c0 true" "$(tail -1 "$STUB_DIR/log")"

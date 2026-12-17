@@ -817,6 +817,7 @@ run_wslc() {
     fi
     lock_lifecycle shared "${SHARE_KEYS[@]}"
     for i in "${!SHARE_KEYS[@]}"; do share "${SHARE_DIRS[i]}" "${SHARE_ROS[i]}" "${SHARE_KEYS[i]}"; done
+    warn_restart_policy ${out[@]+"${out[@]}"}
   fi
   [[ -z "$image" ]] || out+=("$image" "$@")
   log "wslc ${WSLC_GLOBAL[*]+${WSLC_GLOBAL[*]} }$sub ${out[*]}"
@@ -831,6 +832,22 @@ run_wslc() {
     fi
   fi
   exec "$WSLC" ${WSLC_GLOBAL[@]+"${WSLC_GLOBAL[@]}"} "$sub" "${out[@]}"
+}
+
+# warn_restart_policy <run/create options...> : warn when a container with shares
+# gets a restart policy other than `no`. When its wslc session starts again (after
+# a reboot, or `wslc system session terminate`), wslc 3.1+ restarts such a
+# container by itself, without wslc-remote, so its shares aren't brought back and
+# it runs on the volumes' empty directories until it's stopped and started again.
+warn_restart_policy() {
+  local a prev="" policy=""
+  for a in "$@"; do
+    [[ "$prev" == --restart ]] && policy="$a"
+    [[ "$a" == --restart=* ]] && policy="${a#*=}"
+    prev="$a"
+  done
+  [[ -n "$policy" && "$policy" != no ]] || return 0
+  warn "--restart $policy: when its wslc session starts again (e.g. after a reboot), wslc restarts this container by itself, without wslc-remote, and it then runs on an empty directory instead of your files. Run 'wslc stop' and 'wslc start' on it to bring its shares back."
 }
 
 # new_volume_user <vol> <ids> : a container not among <ids> runs with the volume.
