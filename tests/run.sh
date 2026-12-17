@@ -185,12 +185,24 @@ check "exec arguments: -e NAME unset dropped, attached -eNAME split" "-e FOO c0 
   "$(in_wslc "export FOO=1; unset BAR; exec_args -e BAR -eFOO c0 true; printf %s \"\${EXEC_ARGS[*]}\"")"
 check "exec arguments: options after the container are its own" "c0 sh -e BAR" \
   "$(in_wslc "unset BAR; exec_args c0 sh -e BAR; printf %s \"\${EXEC_ARGS[*]}\"")"
+check "exec arguments: -e NAME attached after flags (-iteFOO, -e=FOO), as wslc 3.1 accepts" \
+  "-i -t -e FOO -e FOO c0 true" \
+  "$(in_wslc "export FOO=1; exec_args -iteFOO -e=FOO c0 true; printf %s \"\${EXEC_ARGS[*]}\"")"
+echo cert >"$T/ca.crt"
+: >"$STUB_DIR/log"
+bash "$WSLC_REMOTE" run --rm -dv"$T/ca.crt:/c.crt:ro" alpine true 2>/dev/null
+check "run: a file bind attached after flags (-dv<file>) goes by its Windows path" "yes" \
+  "$(grep -q '^run --rm -d -v \\\\\\\\wsl' "$STUB_DIR/log" && echo yes || echo no)"
 out="$(in_wslc 'log_cmd run -e A=s3cret -e B alpine' 2>&1)"
 check "log line: -e values masked" "yes" "$([[ "$out" == *"-e A=***"* && "$out" != *s3cret* ]] && echo yes || echo no)"
 : >"$STUB_DIR/log"
 FOO=bar bash "$WSLC_REMOTE" exec -e FOO c0 true
 check "exec -e NAME, whole command: NAME reaches wslc.exe through WSLENV" "exec -e FOO c0 true|yes" \
   "$(tail -1 "$STUB_DIR/log")|$(grep -qE '(^|:)FOO$' "$STUB_DIR/wslenv" && echo yes || echo no)"
+: >"$STUB_DIR/log"
+FOO=bar bash "$WSLC_REMOTE" exec -iteFOO c0 true
+check "exec -iteNAME, whole command: passed on split, which wslc 3.0 reads" "exec -i -t -e FOO c0 true" \
+  "$(tail -1 "$STUB_DIR/log")"
 
 : >"$STUB_DIR/log"
 out="$(bash "$WSLC_REMOTE" run -v "$T/nohelp:/x" --help 2>/dev/null)"

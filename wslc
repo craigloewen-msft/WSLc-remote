@@ -1217,12 +1217,16 @@ exec_args() {
   EXEC_ARGS=() EXEC_TRANSLATED=0
   while [[ $# -gt 0 ]]; do
     a="$1"
-    # Combined short flags (-it, -ite NAME), or a short option's attached value.
+    # Combined short flags (-it, -ite NAME), or a short option's attached
+    # value, after flags too (-eNAME, -iteNAME, -e=NAME; see run_wslc). An
+    # attached value is passed on split, which wslc 3.0 reads too.
     if [[ "$a" =~ ^-[dit]+[diteuw]$ ]]; then
       for (( i=1; i<${#a}-1; i++ )); do EXEC_ARGS+=("-${a:i:1}"); done
       a="-${a: -1}"
-    elif [[ "$a" =~ ^-[euw][^=] ]]; then
-      set -- "${a:0:2}" "${a:2}" "${@:2}"; a="$1"
+    elif [[ "$a" =~ ^-([dit]*)([euw])=?(.+)$ ]]; then
+      for (( i=0; i<${#BASH_REMATCH[1]}; i++ )); do EXEC_ARGS+=("-${BASH_REMATCH[1]:i:1}"); done
+      set -- "-${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${@:2}"; a="$1"
+      EXEC_TRANSLATED=1
     fi
     case "$a" in
       -e|--env)       shift; [[ $# -gt 0 ]] || die "$a requires an argument"
