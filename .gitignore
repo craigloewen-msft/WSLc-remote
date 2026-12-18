@@ -13,3 +13,6 @@
 # Build / scratch
 /tmp/
 /build/
+
+# Rust build output
+/target/

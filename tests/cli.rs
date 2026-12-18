@@ -1,0 +1,489 @@
+//! End-to-end tests of the `wslc` binary against a stub wslc.exe (a script
+//! that records its arguments) and a stub unfsd (a TCP listener), so the
+//! share bookkeeping can be checked without Windows.
+
+use std::fs;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::thread::sleep;
+use std::time::Duration;
+
+const STUB_WSLC: &str = r#"#!/usr/bin/env bash
+# One line per call, arguments separated by '|'. Models just enough state:
+# $STUB_DIR/mounted (NFS mount present), volumes (one name per line), users
+# (output of `docker ps` for any volume filter); $STUB_UMOUNT_FAIL makes
+# unmounting fail.
+(IFS='|'; printf '%s\n' "$*") >>"$STUB_DIR/calls"
+cd "$STUB_DIR" || exit 1
+case "$*" in
+  *"mount -i -t nfs"*) touch mounted ;;
+  *umount*) [ -z "$STUB_UMOUNT_FAIL" ] && rm -f mounted ;;
+  *"/proc/mounts"*) [ -e mounted ] ;;
+  "volume create --driver guest "*) echo "$5" >>volumes ;;
+  "volume remove "*|"system session run docker volume rm "*)
+    v="${*: -1}"; grep -vx "$v" volumes >volumes.new; mv volumes.new volumes ;;
+  "system session run docker volume ls -q") cat volumes 2>/dev/null; true ;;
+  "system session run docker ps -aq --filter volume="*) cat users 2>/dev/null; true ;;
+  *) exit "${STUB_EXIT:-0}" ;;
+esac
+"#;
+
+// A native binary: wslc-remote checks /proc/PID/exe to tell whether a server
+// runs the current unfsd, so a script (whose exe is its interpreter) won't do.
+const STUB_UNFSD: &str = r#"
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let port = &args[args.iter().position(|a| a == "-n").unwrap() + 1];
+    let l = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    for c in l.incoming() {
+        drop(c);
+    }
+}
+"#;
+
+fn build_stub_unfsd(out: &Path) {
+    let src = out.with_extension("rs");
+    fs::write(&src, STUB_UNFSD).unwrap();
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let st = Command::new(rustc)
+        .arg("-O")
+        .arg("-o")
+        .arg(out)
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(st.success(), "building the stub unfsd failed");
+}
+
+struct Env {
+    root: PathBuf,
+    base_port: u16,
+}
+
+fn write_exe(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn have(cmd: &str) -> bool {
+    Command::new(cmd).arg("--version").output().is_ok()
+}
+
+impl Env {
+    fn new(name: &str) -> Option<Env> {
+        if !have("bash") {
+            eprintln!("skipping: needs bash");
+            return None;
+        }
+        let root =
+            std::env::temp_dir().join(format!("wslc-remote-it-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("proj")).unwrap();
+        write_exe(&root.join("wslc.exe"), STUB_WSLC);
+        build_stub_unfsd(&root.join("unfsd"));
+        let base_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .min(65000);
+        Some(Env { root, base_port })
+    }
+
+    fn proj(&self) -> String {
+        self.root.join("proj").to_string_lossy().into_owned()
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_wslc"));
+        c.args(args)
+            .env("WSLC", self.root.join("wslc.exe"))
+            .env("WSLC_REMOTE_UNFSD", self.root.join("unfsd"))
+            .env("WSLC_REMOTE_STATE", self.root.join("state"))
+            .env("WSLC_REMOTE_BASE_PORT", self.base_port.to_string())
+            .env("STUB_DIR", &self.root)
+            .env("NO_COLOR", "1");
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(self.root.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    fn state(&self, key: &str) -> Option<String> {
+        fs::read_to_string(self.root.join("state/shares").join(format!("{key}.env"))).ok()
+    }
+
+    fn pid(&self, key: &str) -> i32 {
+        let s = self.state(key).unwrap();
+        s.lines()
+            .find_map(|l| l.strip_prefix("PID="))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+}
+
+impl Drop for Env {
+    /// Stop every stub unfsd this test started, found by executable rather
+    /// than by state file, since a test may remove or rewrite the state.
+    fn drop(&mut self) {
+        for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+                continue;
+            };
+            if fs::read_link(e.path().join("exe")).is_ok_and(|exe| exe.starts_with(&self.root)) {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty())
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// The volume name the bash implementation uses for a directory.
+fn key_for(dir: &str) -> String {
+    let out = Command::new("bash")
+        .args([
+            "-c",
+            "printf 'wslcr_%s' \"$(printf '%s' \"$1\" | sha1sum | cut -c1-12)\"",
+            "_",
+            dir,
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn run_shares_binds_and_volume_rm_tears_down() {
+    let Some(env) = Env::new("run") else { return };
+    let proj = env.proj();
+    let key = key_for(&proj);
+
+    let o = env.run(&[
+        "run",
+        "-v",
+        &format!("{proj}:/w:ro,z"),
+        "--rm",
+        "img",
+        "-v",
+        "named:/n",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    // A read-only bind gets its own (read-only) share.
+    let ro_key = {
+        let out = Command::new("bash")
+            .args([
+                "-c",
+                "printf 'wslcr_%s' \"$(printf '%s\\037ro' \"$1\" | sha1sum | cut -c1-12)\"",
+                "_",
+                &proj,
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let calls = env.calls();
+    assert_eq!(
+        calls.last().unwrap(),
+        &format!("run|-v|{ro_key}:/w:ro,z|--rm|img|-v|named:/n")
+    );
+    assert!(calls
+        .iter()
+        .any(|c| c == &format!("volume|create|--driver|guest|{ro_key}")));
+    assert!(calls
+        .iter()
+        .any(|c| c.contains("mount -i -t nfs") && c.contains(&format!(":{proj}"))));
+    let state = env.state(&ro_key).unwrap();
+    assert!(
+        state.contains("RO=ro") && state.contains(&format!("VOLUME={ro_key}")),
+        "{state}"
+    );
+    let ro_pid = env.pid(&ro_key);
+    unsafe { libc::kill(ro_pid, libc::SIGTERM) };
+    fs::remove_dir_all(env.root.join("state")).unwrap();
+    let _ = fs::remove_file(env.root.join("calls"));
+
+    // rw bind, then reuse.
+    let o = env.run(&["run", "-v", &format!("{proj}:/w"), "img"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let pid = env.pid(&key);
+    assert!(alive(pid));
+    let o = env.run(&["create", "--volume", &format!("{proj}:/w"), "img"]);
+    assert!(stderr(&o).contains("reusing share"), "{}", stderr(&o));
+    assert_eq!(env.pid(&key), pid);
+
+    let o = env.run(&["_served", "--json"]);
+    let json = stdout(&o);
+    assert!(
+        json.starts_with('[') && json.contains("\"running\":true"),
+        "{json}"
+    );
+    assert!(json.contains(&format!("\"dir\":\"{proj}\"")), "{json}");
+
+    // `volume rm` of the share stops it; other names pass through.
+    let o = env.run(&["volume", "rm", &key, "other"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(env.state(&key).is_none());
+    assert!(env.calls().iter().any(|c| c == "volume|remove|other"));
+    sleep(Duration::from_millis(300));
+    assert!(!alive(pid));
+}
+
+#[test]
+fn serve_and_volume_share_one_server() {
+    let Some(env) = Env::new("serve") else { return };
+    let proj = env.proj();
+    let key = key_for(&proj);
+
+    let o = env.run(&["_serve", &proj, "--json"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let json = stdout(&o);
+    assert!(
+        json.contains("\"readOnly\":false") && json.contains(&format!("\"export\":\"{proj}\"")),
+        "{json}"
+    );
+    let pid = env.pid(&key);
+
+    // A run of the same directory reuses the server, and it outlives `_unserve`.
+    assert!(env
+        .run(&["run", "-v", &format!("{proj}:/w"), "img"])
+        .status
+        .success());
+    assert_eq!(env.pid(&key), pid);
+    let o = env.run(&["_unserve", &proj]);
+    assert!(
+        stderr(&o).contains("still used by wslc volume"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(alive(pid));
+
+    // Once the volume is gone (e.g. removed by a `volume prune --all` through
+    // `wslc --session`), prune reconciles.
+    fs::remove_file(env.root.join("volumes")).unwrap();
+    assert!(env.run(&["volume", "prune", "-f"]).status.success());
+    assert!(env.calls().iter().any(|c| c == "volume|prune|-f"));
+    assert!(env.state(&key).is_none());
+    sleep(Duration::from_millis(300));
+    assert!(!alive(pid));
+}
+
+#[test]
+fn reads_state_written_by_the_shell_version() {
+    let Some(env) = Env::new("compat") else {
+        return;
+    };
+    let proj = env.proj();
+    let key = key_for(&proj);
+    fs::create_dir_all(env.root.join("state/shares")).unwrap();
+    let text = Command::new("bash")
+        .args([
+            "-c",
+            "printf 'DIR=%q\\nVOLUME=%q\\nPORT=%q\\nPID=%q\\nRO=%q\\nSERVED=%q\\n' \"$1\" '' 1 999999 '' 1",
+            "_",
+            &proj,
+        ])
+        .output()
+        .unwrap()
+        .stdout;
+    fs::write(env.root.join(format!("state/shares/{key}.env")), text).unwrap();
+    let o = env.run(&["_served"]);
+    assert_eq!(
+        stdout(&o),
+        format!("{proj}\t127.0.0.1:1\trw\tstopped\t_serve\n")
+    );
+}
+
+#[test]
+fn passthrough_and_errors() {
+    let Some(env) = Env::new("pass") else { return };
+    let o = env
+        .cmd(&["images", "--format", "a b"])
+        .env("STUB_EXIT", "3")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(env.calls(), ["images|--format|a b"]);
+
+    let o = env.run(&["_nope"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("unknown wslc-remote command '_nope'"));
+
+    let o = env.run(&["_wslg", "flags"]);
+    assert!(
+        stdout(&o).starts_with("-v wslc-remote-wslg-x11:/tmp/.X11-unix "),
+        "{}",
+        stdout(&o)
+    );
+
+    let o = env
+        .cmd(&["images"])
+        .env("WSLC", env!("CARGO_BIN_EXE_wslc"))
+        .output()
+        .unwrap();
+    assert!(
+        stderr(&o).contains("points back at wslc-remote itself"),
+        "{}",
+        stderr(&o)
+    );
+
+    let o = env.run(&["run", "-v", "/does/not/exist:/x", "img"]);
+    assert!(stderr(&o).contains("passing through: /does/not/exist"));
+    assert_eq!(env.calls().last().unwrap(), "run|-v|/does/not/exist:/x|img");
+}
+
+#[test]
+fn container_run_alias_is_rewritten() {
+    let Some(env) = Env::new("alias") else { return };
+    let proj = env.proj();
+    let key = key_for(&proj);
+    let o = env.run(&[
+        "container",
+        "run",
+        "-itv",
+        &format!("{proj}:/w"),
+        "img",
+        "grep",
+        "-v",
+        "x",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        env.calls().last().unwrap(),
+        &format!("container|run|-it|-v|{key}:/w|img|grep|-v|x")
+    );
+    let o = env.run(&["container", "list"]);
+    assert!(o.status.success());
+    assert_eq!(env.calls().last().unwrap(), "container|list");
+}
+
+#[test]
+fn share_volume_is_never_removed_while_mounted() {
+    let Some(env) = Env::new("delete") else {
+        return;
+    };
+    let proj = env.proj();
+    let key = key_for(&proj);
+    assert!(env
+        .run(&["run", "-v", &format!("{proj}:/w"), "img"])
+        .status
+        .success());
+    let removed = |env: &Env| {
+        env.calls()
+            .iter()
+            .any(|c| c.starts_with("volume|remove|") || c.contains("docker|volume|rm"))
+    };
+
+    // An unmount failure keeps the volume (and the share).
+    let o = env
+        .cmd(&["volume", "delete", &key])
+        .env("STUB_UMOUNT_FAIL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(!removed(&env));
+    assert!(env.state(&key).is_some());
+
+    // So does one for a `wslcr_` volume whose state is gone.
+    let o = env
+        .cmd(&["volume", "rm", "wslcr_000000000000"])
+        .env("STUB_UMOUNT_FAIL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(!removed(&env));
+
+    // `delete` is an alias of `remove`, and tears the share down.
+    let o = env.run(&["volume", "delete", &key]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!env.root.join("mounted").exists());
+    assert!(removed(&env));
+    assert!(env.state(&key).is_none());
+}
+
+#[test]
+fn prune_all_unmounts_unused_shares_first() {
+    let Some(env) = Env::new("prune") else { return };
+    let proj = env.proj();
+    let key = key_for(&proj);
+    assert!(env
+        .run(&["run", "-v", &format!("{proj}:/w"), "img"])
+        .status
+        .success());
+    let prune_calls = |env: &Env| {
+        env.calls()
+            .into_iter()
+            .filter(|c| {
+                c.starts_with("volume|prune") || (c.contains("umount") && !c.contains("mount -i"))
+            })
+            .map(|c| {
+                if c.contains("umount") {
+                    "umount".into()
+                } else {
+                    c
+                }
+            })
+            .collect::<Vec<String>>()
+    };
+
+    // Anonymous-only prunes leave shares alone.
+    assert!(env.run(&["volume", "prune", "-f"]).status.success());
+    assert_eq!(prune_calls(&env), ["volume|prune|-f"]);
+
+    // A share still used by a container stays mounted.
+    fs::write(env.root.join("users"), "abc123\n").unwrap();
+    assert!(env.run(&["volume", "prune", "-af"]).status.success());
+    assert_eq!(prune_calls(&env)[1..], ["volume|prune|-af"]);
+
+    // One that can't be unmounted stops the prune.
+    fs::remove_file(env.root.join("users")).unwrap();
+    let o = env
+        .cmd(&["volume", "prune", "--all"])
+        .env("STUB_UMOUNT_FAIL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(prune_calls(&env)[2..], ["umount"]);
+
+    // Otherwise it is unmounted before the prune; the share survives (here
+    // the prune keeps the volume) and its prune exit status is passed on.
+    let o = env
+        .cmd(&["volume", "prune", "--all"])
+        .env("STUB_EXIT", "2")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(prune_calls(&env)[3..], ["umount", "volume|prune|--all"]);
+    assert!(!env.root.join("mounted").exists());
+    assert!(env.state(&key).is_some());
+
+    // The next run mounts it again.
+    assert!(env
+        .run(&["run", "-v", &format!("{proj}:/w"), "img"])
+        .status
+        .success());
+    assert!(env.root.join("mounted").exists());
+}

@@ -1,0 +1,419 @@
+//! Rewriting `wslc run` / `wslc create` arguments: host bind mounts become
+//! NFS-backed guest volumes, and wslc-remote's own `--wslg` flag is taken out.
+//! Binds of WSLg's socket directories (`-v /tmp/.X11-unix:/tmp/.X11-unix
+//! -v /mnt/wslg:/mnt/wslg`, the usual docker recipe) can't work over NFS, so
+//! they are taken out too and turn WSLg on.
+//!
+//! Only the options before the image are looked at; everything from the image
+//! on is the container's command line and is passed on untouched. Finding the
+//! image means knowing which options take a value, so they are listed here as
+//! `wslc run --help` documents them.
+
+use crate::bail;
+use crate::paths::is_host_path;
+use crate::ui::Result;
+use crate::wslg::{socket_dir, SocketBind};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RunArgs {
+    pub args: Vec<String>,
+    pub wslg: bool,
+    /// The caller's binds of WSLg socket directories (which imply `wslg`).
+    pub wslg_binds: Vec<SocketBind>,
+}
+
+/// Called with a host-path bind source and whether it is read-only. Returns
+/// the volume to use instead, or None to keep the source.
+pub type Nfsify<'a> = dyn FnMut(&str, bool) -> Result<Option<String>> + 'a;
+
+/// Long options of `wslc run`/`create` that take a value. Any other long
+/// option is taken to be a switch: if a new wslc option does take a value,
+/// its value is mistaken for the image and the binds after it are left alone
+/// (they still work, over virtiofs), which beats rewriting the container's
+/// own arguments.
+const LONG_WITH_VALUE: &[&str] = &[
+    "cap-add",
+    "cap-drop",
+    "cidfile",
+    "cpus",
+    "dns",
+    "dns-option",
+    "dns-search",
+    "domainname",
+    "entrypoint",
+    "env",
+    "env-file",
+    "gpus",
+    "health-cmd",
+    "health-interval",
+    "health-retries",
+    "health-start-period",
+    "health-timeout",
+    "hostname",
+    "ip",
+    "label",
+    "memory",
+    "mount",
+    "name",
+    "network",
+    "network-alias",
+    "publish",
+    "pull",
+    "restart",
+    "shm-size",
+    "stop-signal",
+    "stop-timeout",
+    "tmpfs",
+    "ulimit",
+    "user",
+    "volume",
+    "workdir",
+];
+
+/// Short options that take a value (`-e -h -l -m -p -u -v -w`); the others
+/// (`-d -i -t -P`) are switches and can be combined, as in `-itv SRC:DST`.
+const SHORT_WITH_VALUE: &str = "ehlmpuvw";
+
+/// Rewrite the arguments of `wslc run`/`create`.
+pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut wslg = false;
+    let mut binds = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--" || !a.starts_with('-') || a == "-" {
+            // The image (or an explicit end of options): the rest is the
+            // container's command line.
+            out.push(a.clone());
+            out.extend(it.cloned());
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            if name == "wslg" && inline.is_none() {
+                wslg = true;
+                continue;
+            }
+            if !LONG_WITH_VALUE.contains(&name) {
+                out.push(a.clone());
+                continue;
+            }
+            let value = match inline {
+                Some(v) => v.to_string(),
+                None => match it.next() {
+                    Some(v) => v.clone(),
+                    None if matches!(name, "volume" | "mount") => {
+                        bail!("--{name} requires an argument")
+                    }
+                    None => {
+                        out.push(a.clone());
+                        continue;
+                    }
+                },
+            };
+            match name {
+                "volume" => push_v(&mut out, None, v_spec(&value, nfsify, &mut binds)?),
+                "mount" => push_mount(&mut out, &value, nfsify, &mut binds)?,
+                _ => {
+                    out.push(a.clone());
+                    if inline.is_none() {
+                        out.push(value);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // A cluster of short options: switches, then at most one option that
+        // takes a value, either attached (`-v/a:/b`, `-v=/a:/b`) or as the
+        // next argument.
+        let body = &a[1..];
+        let Some(at) = body.find(|c| SHORT_WITH_VALUE.contains(c)) else {
+            out.push(a.clone());
+            continue;
+        };
+        let opt = &body[at..at + 1];
+        let attached = &body[at + 1..];
+        let value = if !attached.is_empty() {
+            attached.strip_prefix('=').unwrap_or(attached).to_string()
+        } else {
+            match it.next() {
+                Some(v) => v.clone(),
+                None if opt == "v" => bail!("-v requires an argument"),
+                None => {
+                    out.push(a.clone());
+                    continue;
+                }
+            }
+        };
+        if opt == "v" {
+            let switches = (at > 0).then(|| format!("-{}", &body[..at]));
+            push_v(&mut out, switches, v_spec(&value, nfsify, &mut binds)?);
+        } else {
+            out.push(a.clone());
+            if attached.is_empty() {
+                out.push(value);
+            }
+        }
+    }
+    Ok(RunArgs {
+        args: out,
+        wslg: wslg || !binds.is_empty(),
+        wslg_binds: binds,
+    })
+}
+
+/// `spec` is None for a WSLg socket bind, which WSLg adds back itself.
+fn push_v(out: &mut Vec<String>, switches: Option<String>, spec: Option<String>) {
+    out.extend(switches);
+    if let Some(spec) = spec {
+        out.push("-v".into());
+        out.push(spec);
+    }
+}
+
+fn nfsify_host(src: &str, ro: bool, nfsify: &mut Nfsify) -> Result<Option<String>> {
+    if is_host_path(src) {
+        nfsify(src, ro)
+    } else {
+        Ok(None)
+    }
+}
+
+/// `SRC:DST[:OPTS]`: a host-directory SRC becomes the NFS volume. An `ro`
+/// option makes the NFS export read-only too. A WSLg socket directory goes
+/// to `binds` instead (None).
+fn v_spec(spec: &str, nfsify: &mut Nfsify, binds: &mut Vec<SocketBind>) -> Result<Option<String>> {
+    let Some((src, rest)) = spec.split_once(':') else {
+        return Ok(Some(spec.to_string()));
+    };
+    if let Some(dir) = socket_dir(src) {
+        binds.push(SocketBind {
+            dir,
+            dst: rest.to_string(),
+        });
+        return Ok(None);
+    }
+    let opts = rest.split_once(':').map(|(_, o)| o).unwrap_or("");
+    let ro = opts.split(',').any(|o| o == "ro");
+    Ok(Some(match nfsify_host(src, ro, nfsify)? {
+        Some(vol) => format!("{vol}:{rest}"),
+        None => spec.to_string(),
+    }))
+}
+
+/// `--mount type=bind,source=S,target=T[,readonly]`. wslc's own `--mount`
+/// only takes Windows paths as bind sources, so a bind becomes a `-v` spec
+/// (with the NFS volume as its source if S is a host directory). Other mount
+/// types (volume, tmpfs, ...) are passed on to wslc unchanged.
+fn push_mount(
+    out: &mut Vec<String>,
+    spec: &str,
+    nfsify: &mut Nfsify,
+    binds: &mut Vec<SocketBind>,
+) -> Result<()> {
+    let (mut src, mut dst, mut ty, mut ro) = (String::new(), String::new(), String::new(), false);
+    for field in spec.split(',') {
+        let (key, val) = field.split_once('=').unwrap_or((field, ""));
+        match key {
+            "type" => ty = val.to_string(),
+            "source" | "src" => src = val.to_string(),
+            "destination" | "dst" | "target" => dst = val.to_string(),
+            "readonly" | "ro" => ro = !matches!(val, "false" | "0"),
+            _ => {}
+        }
+    }
+    if ty != "bind" && !ty.is_empty() {
+        out.push("--mount".into());
+        out.push(spec.to_string());
+        return Ok(());
+    }
+    if dst.is_empty() {
+        bail!("--mount missing destination/target: {spec}");
+    }
+    let dst = if ro { format!("{dst}:ro") } else { dst };
+    if let Some(dir) = socket_dir(&src) {
+        binds.push(SocketBind { dir, dst });
+        return Ok(());
+    }
+    if let Some(vol) = nfsify_host(&src, ro, nfsify)? {
+        src = vol;
+    }
+    push_v(out, None, Some(format!("{src}:{dst}")));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> (RunArgs, Vec<(String, bool)>) {
+        let mut seen = Vec::new();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let r = rewrite(&args, &mut |src, ro| {
+            seen.push((src.to_string(), ro));
+            Ok(Some(format!("VOL{}", seen.len())))
+        })
+        .unwrap();
+        (r, seen)
+    }
+
+    #[test]
+    fn binds_become_volumes() {
+        let (r, seen) = run(&[
+            "-v",
+            "/src:/w",
+            "--volume=./x:/x:ro,z",
+            "-v=named:/n",
+            "-v",
+            "/anon",
+            "img",
+        ]);
+        assert_eq!(
+            r.args,
+            [
+                "-v",
+                "VOL1:/w",
+                "-v",
+                "VOL2:/x:ro,z",
+                "-v",
+                "named:/n",
+                "-v",
+                "/anon",
+                "img"
+            ]
+        );
+        assert_eq!(
+            seen,
+            [("/src".to_string(), false), ("./x".to_string(), true)]
+        );
+        assert!(!r.wslg);
+    }
+
+    #[test]
+    fn short_option_forms() {
+        let (r, seen) = run(&["-itv", "/a:/a", "-v/b:/b", "-dv=/c:/c", "-e", "X", "img"]);
+        assert_eq!(
+            r.args,
+            ["-it", "-v", "VOL1:/a", "-v", "VOL2:/b", "-d", "-v", "VOL3:/c", "-e", "X", "img"]
+        );
+        assert_eq!(seen.len(), 3);
+    }
+
+    #[test]
+    fn container_command_is_untouched() {
+        // Option values that look like options, then the image: nothing after
+        // the image is the caller's to rewrite, not even `-v` or `--wslg`.
+        let args = [
+            "--name",
+            "-v",
+            "-e",
+            "--wslg",
+            "--rm",
+            "--env=A=1",
+            "-w/x",
+            "img",
+            "grep",
+            "-v",
+            "/src:/w",
+            "--mount",
+            "type=bind,src=/a,dst=/b",
+            "--wslg",
+        ];
+        let (r, seen) = run(&args);
+        assert_eq!(r.args, args);
+        assert!(seen.is_empty() && !r.wslg);
+
+        let (r, _) = run(&["-v", "/a:/a", "--", "img", "-v", "/b:/b"]);
+        assert_eq!(r.args, ["-v", "VOL1:/a", "--", "img", "-v", "/b:/b"]);
+    }
+
+    #[test]
+    fn mounts() {
+        let (r, seen) = run(&[
+            "--mount",
+            "type=bind,source=/a,target=/b,readonly",
+            "--mount=type=volume,src=data,dst=/d",
+            "--mount",
+            "type=bind,src=/c,dst=/c,ro=false",
+            "--mount",
+            "type=tmpfs,dst=/t",
+            "img",
+        ]);
+        assert_eq!(
+            r.args,
+            [
+                "-v",
+                "VOL1:/b:ro",
+                "--mount",
+                "type=volume,src=data,dst=/d",
+                "-v",
+                "VOL2:/c",
+                "--mount",
+                "type=tmpfs,dst=/t",
+                "img"
+            ]
+        );
+        assert_eq!(seen, [("/a".to_string(), true), ("/c".to_string(), false)]);
+    }
+
+    #[test]
+    fn wslg_is_consumed() {
+        let (r, _) = run(&["--rm", "--wslg", "img", "xterm"]);
+        assert_eq!(r.args, ["--rm", "img", "xterm"]);
+        assert!(r.wslg);
+    }
+
+    #[test]
+    fn wslg_socket_binds_turn_on_wslg() {
+        let (r, seen) = run(&[
+            "-itv",
+            "/tmp/.X11-unix:/tmp/.X11-unix",
+            "--volume=/mnt/wslg/:/mnt/wslg",
+            "--mount",
+            "type=bind,src=/mnt/wslg,dst=/w,readonly",
+            "-v",
+            "/mnt/wslg/runtime-dir:/r",
+            "img",
+        ]);
+        assert!(seen.iter().all(|(s, _)| s == "/mnt/wslg/runtime-dir"));
+        assert_eq!(r.args, ["-it", "-v", "VOL1:/r", "img"]);
+        assert!(r.wslg);
+        let dsts: Vec<_> = r
+            .wslg_binds
+            .iter()
+            .map(|b| (b.dir, b.dst.as_str()))
+            .collect();
+        assert_eq!(
+            dsts,
+            [
+                ("/tmp/.X11-unix", "/tmp/.X11-unix"),
+                ("/mnt/wslg", "/mnt/wslg"),
+                ("/mnt/wslg", "/w:ro")
+            ]
+        );
+    }
+
+    #[test]
+    fn kept_when_nfsify_declines() {
+        let args = vec!["-v".to_string(), "/nope:/x".to_string()];
+        let r = rewrite(&args, &mut |_, _| Ok(None)).unwrap();
+        assert_eq!(r.args, ["-v", "/nope:/x"]);
+    }
+
+    #[test]
+    fn errors() {
+        let mut never = |_: &str, _: bool| -> Result<Option<String>> { unreachable!() };
+        for args in [
+            &["-v"][..],
+            &["--rm", "-itv"],
+            &["--mount", "type=bind,src=/a"],
+        ] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert!(rewrite(&args, &mut never).is_err(), "{args:?}");
+        }
+    }
+}

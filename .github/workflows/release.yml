@@ -1,0 +1,50 @@
+name: Release
+
+# Push a tag like v0.2.0 to publish static binaries; install.sh downloads them.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches Cargo.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != v$version in Cargo.toml"; exit 1; }
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.arch }}-unknown-linux-musl
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target ${{ matrix.arch }}-unknown-linux-musl
+      - name: Package
+        run: |
+          asset="wslc-remote-${{ matrix.arch }}-linux"
+          cp "target/${{ matrix.arch }}-unknown-linux-musl/release/wslc" "$asset"
+          "./$asset" _version
+          sha256sum "$asset" > "$asset.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wslc-remote-${{ matrix.arch }}
+          path: wslc-remote-${{ matrix.arch }}-linux*
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes wslc-remote-*-linux*

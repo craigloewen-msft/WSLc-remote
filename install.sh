@@ -4,22 +4,25 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/craigloewen-msft/WSLc-remote/main/install.sh | bash
 #
-# Installs the `wslc` script into ~/.local/bin and its one external dependency:
-# `unfsd` (UNFS3 userspace NFSv3 server), built from the official UNFS3 release
-# with wslc-remote's patches as `wslc-remote-unfsd`. Distro packages of unfs3
-# aren't used: they truncate files the container opens with O_CREAT (see
-# patch_unfs3_source below).
+# Installs the `wslc` binary (with a `container` alias) into ~/.local/bin and
+# its one external dependency: `unfsd` (UNFS3 userspace NFSv3 server), built
+# from the official UNFS3 release with wslc-remote's patches as
+# `wslc-remote-unfsd`. Distro packages of unfs3 aren't used: they truncate
+# files the container opens with O_CREAT (see patch_unfs3_source below).
+#
+# `wslc` is a static Linux binary. Piped from curl, the installer downloads it
+# from the GitHub release; run from a clone, it builds the clone with cargo.
 #
 # Options (also settable via env):
 #   --dir DIR        install directory        (WSLC_REMOTE_INSTALL_DIR, default ~/.local/bin)
-#   --ref REF        git ref to download from (WSLC_REMOTE_REF, default main)
+#   --ref TAG        release to install       (WSLC_REMOTE_REF, default latest)
 #   --skip-deps      do not touch unfsd       (WSLC_REMOTE_SKIP_DEPS=1)
 #   --help
 #
 set -euo pipefail
 
 REPO_SLUG="${WSLC_REMOTE_REPO:-craigloewen-msft/WSLc-remote}"
-REF="${WSLC_REMOTE_REF:-main}"
+REF="${WSLC_REMOTE_REF:-latest}"
 INSTALL_DIR="${WSLC_REMOTE_INSTALL_DIR:-$HOME/.local/bin}"
 SKIP_DEPS="${WSLC_REMOTE_SKIP_DEPS:-0}"
 BIN_NAME="wslc"
@@ -39,9 +42,12 @@ wslc-remote installer — installs the `wslc` command into ~/.local/bin.
 
   curl -fsSL https://raw.githubusercontent.com/craigloewen-msft/WSLc-remote/main/install.sh | bash
 
+Piped from curl, it downloads the prebuilt binary from the GitHub release.
+Run from a clone (./install.sh), it builds that clone with cargo instead.
+
 Options (also settable via env):
   --dir DIR     install directory        (WSLC_REMOTE_INSTALL_DIR, default ~/.local/bin)
-  --ref REF     git ref to download from (WSLC_REMOTE_REF, default main)
+  --ref TAG     release to install       (WSLC_REMOTE_REF, default latest)
   --skip-deps   do not touch unfsd       (WSLC_REMOTE_SKIP_DEPS=1)
   -h, --help    show this help
 EOF
@@ -60,8 +66,6 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
-
-RAW_URL="https://raw.githubusercontent.com/$REPO_SLUG/$REF/$BIN_NAME"
 
 # ---------------------------------------------------------------------------
 # Preflight
@@ -83,8 +87,15 @@ if ! command -v wslc.exe >/dev/null 2>&1 && [[ ! -x "/mnt/c/Program Files/WSL/ws
   warn "could not find wslc.exe — install WSL container support, or set \$WSLC to its path"
 fi
 
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|aarch64) ;;
+  arm64) ARCH=aarch64 ;;
+  *) die "unsupported CPU architecture '$ARCH' (wslc-remote ships x86_64 and aarch64 builds)" ;;
+esac
+
 # ---------------------------------------------------------------------------
-# Install the script
+# Install the binary
 
 fetch_to() {
   local url="$1" dest="$2"
@@ -99,32 +110,71 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 staged="$TMP_DIR/$BIN_NAME"
-# Run from a clone (or any directory holding the script) and we use that copy,
-# so the repo is testable before it is ever pushed.
+
+# build_from_source <dir> : builds the crate in <dir> and stages its binary.
+# It's built for musl so it's static: `wslc --wslg` runs this same binary in a
+# FROM-scratch relay container inside the runtime VM.
+build_from_source() {
+  local src="$1" target="$ARCH-unknown-linux-musl" out
+  command -v cargo >/dev/null 2>&1 \
+    || die "building from source needs Rust's cargo (https://rustup.rs); or install a release: curl -fsSL https://raw.githubusercontent.com/$REPO_SLUG/main/install.sh | bash"
+  if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed 2>/dev/null | grep -qx "$target"; then
+    info "adding the Rust target $target"
+    rustup target add "$target" >/dev/null 2>&1 || warn "could not add the Rust target $target"
+  fi
+  info "building $src with cargo (target $target)"
+  if cargo build --manifest-path "$src/Cargo.toml" --release --locked --quiet --target "$target"; then
+    out="$src/target/$target/release/$BIN_NAME"
+  else
+    warn "could not build for $target; building a dynamically linked binary instead (--wslg will be unavailable)"
+    cargo build --manifest-path "$src/Cargo.toml" --release --locked --quiet || die "cargo build failed"
+    out="$src/target/release/$BIN_NAME"
+  fi
+  cp "$out" "$staged"
+}
+
+# Run from a clone and we build that clone, so the repo is testable before it
+# is ever released.
 self_dir=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
-if [[ -n "$self_dir" && -f "$self_dir/$BIN_NAME" ]]; then
-  info "installing from local checkout: $self_dir/$BIN_NAME"
-  cp "$self_dir/$BIN_NAME" "$staged"
+if [[ -n "$self_dir" && -f "$self_dir/Cargo.toml" && -f "$self_dir/src/main.rs" ]]; then
+  build_from_source "$self_dir"
 else
-  info "downloading $BIN_NAME from $REPO_SLUG@$REF"
-  fetch_to "$RAW_URL" "$staged" || die "download failed: $RAW_URL"
+  asset="wslc-remote-$ARCH-linux"
+  if [[ "$REF" == latest ]]; then
+    url="https://github.com/$REPO_SLUG/releases/latest/download/$asset"
+  else
+    url="https://github.com/$REPO_SLUG/releases/download/$REF/$asset"
+  fi
+  info "downloading $asset ($REF release of $REPO_SLUG)"
+  fetch_to "$url" "$staged" || die "download failed: $url"
+  if fetch_to "$url.sha256" "$TMP_DIR/sha256" 2>/dev/null && command -v sha256sum >/dev/null 2>&1; then
+    want="$(cut -d' ' -f1 "$TMP_DIR/sha256")"
+    got="$(sha256sum "$staged" | cut -d' ' -f1)"
+    [[ "$want" == "$got" ]] || die "checksum mismatch for $url (expected $want, got $got)"
+  else
+    warn "could not verify the download's checksum"
+  fi
 fi
 
-[[ -s "$staged" ]] || die "downloaded file is empty: $RAW_URL"
-head -n1 "$staged" | grep -q '^#!' || die "downloaded file is not a script (got HTML?): $RAW_URL"
-grep -q 'wslc-remote' "$staged" || die "downloaded file does not look like wslc-remote: $RAW_URL"
+[[ "$(head -c4 "$staged" | od -An -c | tr -d ' ')" == '177ELF' ]] \
+  || die "the staged $BIN_NAME is not a Linux binary (got HTML?)"
+chmod +x "$staged"
+version="$("$staged" _version 2>/dev/null)" || true
+[[ "$version" == wslc-remote* ]] || die "the staged $BIN_NAME does not run or is not wslc-remote"
 
 mkdir -p "$INSTALL_DIR" || die "cannot create install directory: $INSTALL_DIR"
 [[ -w "$INSTALL_DIR" ]] || die "install directory is not writable: $INSTALL_DIR"
 
 target="$INSTALL_DIR/$BIN_NAME"
-chmod +x "$staged"
-mv -f "$staged" "$target"
-info "installed $target"
+# Staged beside the target so the final mv is a rename: a running wslc (e.g. a
+# WSLg bridge) keeps its old binary instead of failing with "text file busy".
+cp "$staged" "$target.new.$$"
+mv -f "$target.new.$$" "$target"
+info "installed $target ($version)"
 
 container_alias="$INSTALL_DIR/container"
 if [[ -e "$container_alias" || -L "$container_alias" ]] \
