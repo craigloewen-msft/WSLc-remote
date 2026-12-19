@@ -499,6 +499,49 @@ fn env_and_files_wslc_opens_get_their_docker_meaning() {
     assert!(!call.contains("s3cr3t") && !stderr(&o).contains("s3cr3t"));
 }
 
+#[test]
+fn exec_env_gets_its_docker_meaning() {
+    let Some(env) = Env::new("execenv") else {
+        return;
+    };
+    let proj = env.proj();
+    let o = env
+        .cmd(&[
+            "container",
+            "exec",
+            "-e",
+            "TOKEN",
+            "-ite",
+            "UNSET_X",
+            "--env-file",
+            &format!("{proj}/e.env"),
+            "web",
+            "sh",
+            "-e",
+            "UNSET_X",
+        ])
+        .env("TOKEN", "s3cr3t")
+        .env_remove("WSLENV")
+        .env_remove("UNSET_X")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        env.calls().last().unwrap(),
+        &format!(
+            "container|exec|-e|TOKEN|-it|--env-file|{}|web|sh|-e|UNSET_X",
+            win(&format!("{proj}/e.env"))
+        )
+    );
+    let wslenv = fs::read_to_string(env.root.join("wslenv")).unwrap();
+    assert_eq!(wslenv.trim(), "TOKEN");
+
+    // Nothing to translate: passed on as given.
+    let o = env.run(&["exec", "-it", "web", "sh"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(env.calls().last().unwrap(), "exec|-it|web|sh");
+}
+
 fn mounts_again(calls: &[String]) -> bool {
     calls.iter().any(|c| c.contains("mount -i -t nfs"))
 }

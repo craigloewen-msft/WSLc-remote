@@ -17,10 +17,13 @@
 //! mounted again where the runtime VM lost the mount (see `Shares::restore`).
 //! `exec` runs in a container that already has its mounts, so it only brings
 //! back the servers that are gone, without asking the runtime VM anything
-//! (see `Shares::revive_servers`).
+//! (see `Shares::revive_servers`); its `-e NAME` and `--env-file` then get
+//! their docker meaning, as for `run` (see `compat`).
 
 use std::ffi::OsString;
 
+use crate::args::Translate;
+use crate::compat;
 use crate::config::Config;
 use crate::nfs::volume_mount;
 use crate::share::Shares;
@@ -51,6 +54,15 @@ pub fn main(cfg: &Config, wslc: &Wslc, verb: &[&str], args: &[OsString]) -> Resu
             Some(&"exec") => {
                 if exec_container(&utf8).is_some() {
                     shares.revive_servers();
+                }
+                // -e NAME and --env-file get their docker meaning, as for run.
+                let mut wslenv = Vec::new();
+                let new = exec_args(&utf8, &mut compat::translator(&mut wslenv))?;
+                if new != utf8 || !wslenv.is_empty() {
+                    return Err(wslc.exec_env(
+                        verb.iter().map(|v| v.to_string()).chain(new),
+                        compat::wslenv_for(&wslenv).as_deref(),
+                    ));
                 }
             }
             Some(&"restart") => {
@@ -172,6 +184,86 @@ fn exec_container(args: &[String]) -> Option<&str> {
         return Some(a);
     }
     None
+}
+
+/// `exec`'s arguments with the values of `-e`/`--env` and `--env-file`
+/// handed to `translate`, as `run` does (see `compat`). The container and its
+/// command are left alone.
+fn exec_args(args: &[String], translate: &mut Translate) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--" || !a.starts_with('-') || a == "-" {
+            out.push(a.clone());
+            out.extend(it.cloned());
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            if !EXEC_LONG_WITH_VALUE.contains(&name) {
+                out.push(a.clone());
+                continue;
+            }
+            let Some(value) = inline.map(String::from).or_else(|| it.next().cloned()) else {
+                out.push(a.clone());
+                continue;
+            };
+            let new = if matches!(name, "env" | "env-file") {
+                translate(name, &value)?
+            } else {
+                Some(value.clone())
+            };
+            match (new, inline) {
+                (None, _) => {}
+                (Some(new), Some(_)) if new == value => out.push(a.clone()),
+                (Some(new), Some(_)) => out.push(format!("--{name}={new}")),
+                (Some(new), None) => out.extend([a.clone(), new]),
+            }
+            continue;
+        }
+        // Switches, then at most one option that takes a value.
+        let body = &a[1..];
+        let Some(at) = body.find(|c| EXEC_SHORT_WITH_VALUE.contains(c)) else {
+            out.push(a.clone());
+            continue;
+        };
+        let (opt, attached) = (&body[at..at + 1], &body[at + 1..]);
+        let value = if attached.is_empty() {
+            match it.next() {
+                Some(v) => v.clone(),
+                None => {
+                    out.push(a.clone());
+                    continue;
+                }
+            }
+        } else {
+            attached.strip_prefix('=').unwrap_or(attached).to_string()
+        };
+        let switches = (at > 0).then(|| format!("-{}", &body[..at]));
+        let new = if opt == "e" {
+            translate("env", &value)?
+        } else {
+            Some(value.clone())
+        };
+        match new {
+            Some(new) if new == value => {
+                out.push(a.clone());
+                if attached.is_empty() {
+                    out.push(value);
+                }
+            }
+            // Passed split, as wslc 3.0 reads it too.
+            Some(new) => {
+                out.extend(switches);
+                out.extend([format!("-{opt}"), new]);
+            }
+            None => out.extend(switches),
+        }
+    }
+    Ok(out)
 }
 
 /// A container, as the runtime VM's docker sees it.
@@ -306,6 +398,56 @@ mod tests {
         ] {
             assert_eq!(target(args).as_deref(), want, "{args:?}");
         }
+    }
+
+    #[test]
+    fn exec_translation() {
+        let args = strings(&[
+            "-e",
+            "NAME",
+            "-ite",
+            "GONE",
+            "-eKEEP=1",
+            "--env=NAME",
+            "--env-file",
+            "e.env",
+            "-u",
+            "root",
+            "web",
+            "sh",
+            "-e",
+            "NAME",
+        ]);
+        let out = exec_args(&args, &mut |name, v| {
+            Ok(match (name, v) {
+                (_, "GONE") => None,
+                (_, "NAME") => Some("NAME=v".to_string()),
+                ("env-file", _) => Some(format!("W:\\{v}")),
+                _ => Some(v.to_string()),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            out,
+            strings(&[
+                "-e",
+                "NAME=v",
+                "-it",
+                "-eKEEP=1",
+                "--env=NAME=v",
+                "--env-file",
+                "W:\\e.env",
+                "-u",
+                "root",
+                "web",
+                "sh",
+                "-e",
+                "NAME",
+            ])
+        );
+        // Nothing to translate: the arguments as given.
+        let same = exec_args(&args, &mut |_, v| Ok(Some(v.to_string()))).unwrap();
+        assert_eq!(same, args);
     }
 
     #[test]
