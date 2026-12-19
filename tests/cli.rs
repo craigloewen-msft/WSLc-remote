@@ -356,6 +356,25 @@ fn passthrough_and_errors() {
 }
 
 #[test]
+fn env_values_stay_out_of_the_log() {
+    let Some(env) = Env::new("envlog") else {
+        return;
+    };
+    let o = env.run(&["run", "-e", "TOKEN=s3cr3t", "--rm", "img", "env"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("wslc run -e TOKEN=*** --rm img env") && !err.contains("s3cr3t"),
+        "{err}"
+    );
+    // wslc.exe still gets the value.
+    assert_eq!(
+        env.calls().last().unwrap(),
+        "run|-e|TOKEN=s3cr3t|--rm|img|env"
+    );
+}
+
+#[test]
 fn container_run_alias_is_rewritten() {
     let Some(env) = Env::new("alias") else { return };
     let proj = env.proj();
