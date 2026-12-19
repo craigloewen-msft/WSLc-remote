@@ -11,6 +11,9 @@
 //!   run, create    host binds are NFS-ified, `--wslg` is applied, then the
 //!   (also under    real `wslc` is exec'd
 //!   `container`)
+//!   start, restart the shares the container uses are brought back (e.g.
+//!   exec (also     after `wsl --shutdown`), then the real `wslc` is exec'd
+//!   under `container`)
 //!   volume         `remove` tears down shares; `prune` unmounts them first
 //!   _verbs         wslc-remote's own commands (`_check`, `_serve`, ...)
 //!   anything else  forwarded unchanged to wslc.exe
@@ -70,9 +73,13 @@ fn run(args: Vec<OsString>) -> Result<i32> {
     let wslc = Wslc::new(&cfg.wslc);
     match verb {
         "run" | "create" => cmd::run::main(&cfg, &wslc, &[verb], &strings(rest)?),
+        "start" | "restart" | "exec" => cmd::lifecycle::main(&cfg, &wslc, &[verb], rest),
         "container" => match rest.first().and_then(|a| a.to_str()) {
             Some(sub @ ("run" | "create")) => {
                 cmd::run::main(&cfg, &wslc, &[verb, sub], &strings(&rest[1..])?)
+            }
+            Some(sub @ ("start" | "restart" | "exec")) => {
+                cmd::lifecycle::main(&cfg, &wslc, &[verb, sub], &rest[1..])
             }
             _ => Err(wslc.exec(&args)),
         },

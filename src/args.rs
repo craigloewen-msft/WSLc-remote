@@ -20,6 +20,8 @@ pub struct RunArgs {
     pub wslg: bool,
     /// The caller's binds of WSLg socket directories (which imply `wslg`).
     pub wslg_binds: Vec<SocketBind>,
+    /// The `--restart` policy, if one is given.
+    pub restart: Option<String>,
 }
 
 /// Called with a host-path bind source and whether it is read-only. Returns
@@ -79,6 +81,7 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
     let mut out = Vec::with_capacity(args.len());
     let mut wslg = false;
     let mut binds = Vec::new();
+    let mut restart = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--" || !a.starts_with('-') || a == "-" {
@@ -118,6 +121,9 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
                 "volume" => push_v(&mut out, None, v_spec(&value, nfsify, &mut binds)?),
                 "mount" => push_mount(&mut out, &value, nfsify, &mut binds)?,
                 _ => {
+                    if name == "restart" {
+                        restart = Some(value.clone());
+                    }
                     out.push(a.clone());
                     if inline.is_none() {
                         out.push(value);
@@ -163,6 +169,7 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
         args: out,
         wslg: wslg || !binds.is_empty(),
         wslg_binds: binds,
+        restart,
     })
 }
 
@@ -358,6 +365,17 @@ mod tests {
             ]
         );
         assert_eq!(seen, [("/a".to_string(), true), ("/c".to_string(), false)]);
+    }
+
+    #[test]
+    fn restart_policy() {
+        let policy = |a: &[&str]| run(a).0.restart;
+        assert_eq!(
+            policy(&["--restart", "always", "img"]).as_deref(),
+            Some("always")
+        );
+        assert_eq!(policy(&["--restart=no", "img"]).as_deref(), Some("no"));
+        assert_eq!(policy(&["img", "--restart", "always"]), None);
     }
 
     #[test]
