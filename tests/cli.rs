@@ -533,6 +533,38 @@ fn exec_brings_a_gone_server_back() {
 }
 
 #[test]
+fn restart_policy_with_shares_is_warned_about() {
+    let Some(env) = Env::new("policy") else {
+        return;
+    };
+    let proj = env.proj();
+    let warned = |args: &[&str]| {
+        let o = env.run(args);
+        assert!(o.status.success(), "{}", stderr(&o));
+        stderr(&o).contains("restarts this container by itself")
+    };
+    let bind = format!("{proj}:/w");
+    assert!(warned(&[
+        "run",
+        "-d",
+        "--restart",
+        "always",
+        "-v",
+        &bind,
+        "img"
+    ]));
+    assert!(warned(&[
+        "create",
+        "--restart=on-failure",
+        "-v",
+        &bind,
+        "img"
+    ]));
+    assert!(!warned(&["run", "-d", "--restart=no", "-v", &bind, "img"]));
+    assert!(!warned(&["run", "-d", "--restart", "always", "img"]));
+}
+
+#[test]
 fn start_refuses_a_share_it_has_no_record_of() {
     let Some(env) = Env::new("unknown") else {
         return;
