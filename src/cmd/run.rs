@@ -20,6 +20,7 @@ pub fn main(cfg: &Config, wslc: &Wslc, verb: &[&str], argv: &[String]) -> Result
     let shares = Shares::new(cfg, wslc);
     shares.store.ensure()?;
     let mut lock: Option<Lock> = None;
+    let mut shared = false;
     let plan = args::rewrite(argv, &mut |src, ro| {
         let Some(dir) = logical_abs(src).and_then(|p| p.into_os_string().into_string().ok()) else {
             warn!("bind source is not an existing directory, passing through: {src}");
@@ -28,9 +29,19 @@ pub fn main(cfg: &Config, wslc: &Wslc, verb: &[&str], argv: &[String]) -> Result
         if lock.is_none() {
             lock = Some(shares.lock()?);
         }
-        shares.share(&dir, ro).map(Some)
+        let vol = shares.share(&dir, ro)?;
+        shared = true;
+        Ok(Some(vol))
     })?;
     drop(lock);
+
+    // wslc 3.1+ restarts such a container by itself when its session starts
+    // again, which doesn't go through wslc-remote (see `cmd::lifecycle`).
+    if let Some(policy) = plan.restart.as_deref().filter(|p| shared && *p != "no") {
+        warn!(
+            "--restart {policy}: when its wslc session starts again (after a reboot, or 'wslc system session terminate'), wslc restarts this container by itself, without wslc-remote, so its shares aren't brought back first: it then runs on empty directories instead of your files. 'wslc restart' it to bring them back."
+        );
+    }
 
     let mut shown = plan.for_log();
     let mut out = plan.args;

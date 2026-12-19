@@ -5,16 +5,18 @@
 //! backing store (runtime VM, 127.0.0.1) ── WSL localhost forwarding ── unfsd
 //! (this distro) ── ext4 files.
 
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::config::{Config, LOOPBACK};
 use crate::nfs::{
-    alloc_port, mount_opts, reach_snippet, server_current, start_unfsd, vol_name_for,
+    alloc_port, mount_opts, mount_test, reach_snippet, server_current, start_unfsd, vol_name_for,
 };
 use crate::paths::{logical_abs, sh_quote};
 use crate::state::{Share, Store};
 use crate::sys::{self, Lock};
-use crate::ui::{Error, Result};
+use crate::ui::{Context, Error, Result};
 use crate::wslc::Wslc;
 use crate::{bail, log, warn};
 
@@ -31,8 +33,6 @@ pub struct Served {
     pub port: u16,
     pub pid: i32,
     pub ro: bool,
-    /// A new server was started (so any existing mount points at a dead one).
-    pub fresh: bool,
 }
 
 fn volume_data(vol: &str) -> String {
@@ -91,56 +91,50 @@ impl<'a> Shares<'a> {
                     port,
                     pid,
                     ro,
-                    fresh: false,
                 });
             }
             log!("restarting the NFS server for {dir}: it runs an outdated unfsd");
         }
         if let Some(pid) = self.live_pid(&key, &prev) {
             sys::terminate(pid);
-        }
-
-        let port = alloc_port(self.cfg, &self.store)?;
-        log!(
-            "serving {dir} over NFS on {LOOPBACK}:{port}{}",
-            if ro { " (read-only)" } else { "" }
-        );
-        let log = self.store.log_path(&key);
-        let mut child = start_unfsd(&unfsd, &self.store.exports_path(&key), &log, &dir, port, ro)?;
-        let pid = child.id() as i32;
-
-        // Wait for OUR server. Stop the moment it exits (e.g. it couldn't bind
-        // the port): otherwise another server already on `port` would pass the
-        // check and we'd mount the wrong export.
-        let mut exited = false;
-        sys::wait_until(Duration::from_secs(5), || {
-            exited = child.try_wait().ok().flatten().is_some();
-            exited || sys::port_is_up(port)
-        });
-        if exited || !sys::port_is_up(port) {
-            let why = if exited {
-                format!(
-                    "NFS server (unfsd) exited at startup — port {port} may be held by a stale server. See {}",
-                    log.display()
-                )
-            } else {
-                format!(
-                    "NFS server did not come up on {LOOPBACK}:{port} (see {})",
-                    log.display()
-                )
-            };
-            // Kill and reap through `child`: once reaped, its pid may be reused.
-            let _ = child.kill();
-            let _ = child.wait();
-            // Only a share with a wslc volume has anything in the runtime VM to undo.
-            if !prev.volume.is_empty() {
-                self.abort_share(&key, None);
-            } else {
-                let _ = std::fs::remove_file(self.store.env_path(&key));
-                let _ = std::fs::remove_file(self.store.exports_path(&key));
+            if let Some(port) = prev.port {
+                sys::wait_until(Duration::from_secs(2), || !sys::tcp_listening(port));
             }
-            bail!("{why}");
         }
+
+        // The recorded port first, while it is free (as alloc_port checks): an
+        // NFS mount still using it (say, under a container that kept running
+        // through `wsl --shutdown`) then reconnects to the new server by itself,
+        // since NFSv3 is stateless and unfsd's file handles outlive the server.
+        let mut started = None;
+        if let Some(port) = prev
+            .port
+            .filter(|&p| !sys::tcp_listening(p) && !sys::port_is_up(p))
+        {
+            match self.start_server(&unfsd, &key, &dir, port, ro) {
+                Ok(pid) => started = Some((port, pid)),
+                Err(e) => warn!("{e}; serving {dir} on another port"),
+            }
+        }
+        let (port, pid) = match started {
+            Some(s) => s,
+            None => {
+                let port = alloc_port(self.cfg, &self.store)?;
+                match self.start_server(&unfsd, &key, &dir, port, ro) {
+                    Ok(pid) => (port, pid),
+                    Err(e) => {
+                        // A share with a wslc volume is kept as it is: its
+                        // containers need it, and the next run or start tries
+                        // again. Otherwise leave nothing behind.
+                        if prev.volume.is_empty() {
+                            let _ = std::fs::remove_file(self.store.env_path(&key));
+                            let _ = std::fs::remove_file(self.store.exports_path(&key));
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        };
 
         let share = Share {
             dir: dir.clone(),
@@ -156,61 +150,112 @@ impl<'a> Shares<'a> {
             port,
             pid,
             ro,
-            fresh: true,
         })
+    }
+
+    /// Start unfsd serving `dir` on LOOPBACK:`port` and wait until it listens.
+    fn start_server(&self, unfsd: &Path, key: &str, dir: &str, port: u16, ro: bool) -> Result<i32> {
+        log!(
+            "serving {dir} over NFS on {LOOPBACK}:{port}{}",
+            if ro { " (read-only)" } else { "" }
+        );
+        let log = self.store.log_path(key);
+        let mut child = start_unfsd(unfsd, &self.store.exports_path(key), &log, dir, port, ro)?;
+        let pid = child.id() as i32;
+
+        // Wait for OUR server. Stop the moment it exits (e.g. it couldn't bind
+        // the port): otherwise another server already on `port` would pass the
+        // check and we'd mount the wrong export.
+        let mut exited = false;
+        sys::wait_until(Duration::from_secs(5), || {
+            exited = child.try_wait().ok().flatten().is_some();
+            exited || sys::port_is_up(port)
+        });
+        if exited || !sys::port_is_up(port) {
+            // Kill and reap through `child`: once reaped, its pid may be reused.
+            let _ = child.kill();
+            let _ = child.wait();
+            if exited {
+                bail!(
+                    "NFS server (unfsd) exited at startup — port {port} may be held by a stale server. See {}",
+                    log.display()
+                );
+            }
+            bail!(
+                "NFS server did not come up on {LOOPBACK}:{port} (see {})",
+                log.display()
+            );
+        }
+        Ok(pid)
     }
 
     /// Serve `dir` (reusing a running server, e.g. one started by `_serve`) and
     /// NFS-mount it on a wslc guest volume's backing store. Returns the volume.
     pub fn share(&self, dir: &str, ro: bool) -> Result<String> {
+        self.share_served(dir, ro).map(|(s, _)| s.key)
+    }
+
+    /// `share`, returning the server, and whether the volume had to be
+    /// NFS-mounted (again).
+    fn share_served(&self, dir: &str, ro: bool) -> Result<(Served, bool)> {
         let s = self.serve(dir, ro)?;
         let vol = s.key.clone();
-        if !s.fresh && self.vol_mounted(&vol) {
-            // Record the volume so the server outlives `_unserve`.
-            if let Some(cur) = self.store.load(&vol).filter(|c| c.volume.is_empty()) {
-                self.store.save(
-                    &vol,
-                    &Share {
-                        volume: vol.clone(),
-                        ..cur
-                    },
-                )?;
-            }
+        let ino = std::fs::metadata(&s.dir)
+            .context(format!("cannot read {}", s.dir))?
+            .ino();
+        // An existing share whose mount reaches `dir` through this server's
+        // port (a server that kept running, or one started again on the port
+        // the mount uses, which it reconnects to): keep it. Replacing it would
+        // fail the I/O of any container still using it.
+        let existing = self.store.load(&vol).is_some_and(|c| !c.volume.is_empty());
+        if existing && self.mount_current(&vol, s.port, ino) {
             log!(
                 "reusing share: {} -> volume '{vol}' (port {})",
                 s.dir,
                 s.port
             );
-            return Ok(vol);
+            return Ok((s, false));
         }
 
-        log!("creating wslc guest volume '{vol}' and NFS-mounting its backing store");
+        // An existing share's mount is missing (the runtime VM restarted),
+        // points at a server on another port, or holds a stale handle. The
+        // script keeps a current mount too, in case the check above couldn't
+        // ask the runtime VM, and unmounts before touching the mount point,
+        // which a mount whose server is gone would hang.
+        if existing {
+            log!("NFS-mounting the backing store of volume '{vol}' again");
+        } else {
+            log!("creating wslc guest volume '{vol}' and NFS-mounting its backing store");
+        }
         self.wslc.create_guest_volume(&vol);
-        // A fresh server means an existing mount points at a dead one: replace it.
         let script = format!(
-            "T={data}; mkdir -p \"$T\"; if grep -q \" $T nfs \" /proc/mounts; then [ {fresh} -eq 1 ] || exit 0; umount -f \"$T\" 2>/dev/null || umount -l \"$T\"; fi; {reach}; mount -i -t nfs -o {opts} {src} \"$T\"",
+            "T={data}; if {current}; then exit 0; fi; if grep -q \" $T nfs \" /proc/mounts; then umount -f \"$T\" 2>/dev/null || umount -l \"$T\"; fi; mkdir -p \"$T\"; {reach}; mount -i -t nfs -o {opts} {src} \"$T\"",
             data = volume_data(&vol),
-            fresh = u8::from(s.fresh),
+            current = mount_test(s.port, ino),
             reach = reach_snippet(s.port),
             opts = mount_opts(s.port),
             src = sh_quote(&format!(":{}", s.dir)),
         );
         if !self.wslc.sh_visible(&script) {
-            let cur = self.store.load(&vol).unwrap_or_default();
-            // Leave a server that `_serve` still needs running; just undo the volume.
-            if cur.served {
-                if self.unmount_volume(&vol) {
-                    self.wslc.remove_volume(&vol);
+            // An existing share is kept for its containers: the next run or
+            // start tries again.
+            if !existing {
+                let cur = self.store.load(&vol).unwrap_or_default();
+                // Leave a server that `_serve` still needs running; just undo the volume.
+                if cur.served {
+                    if self.unmount_volume(&vol) {
+                        self.wslc.remove_volume(&vol);
+                    }
+                    self.store.save(
+                        &vol,
+                        &Share {
+                            volume: String::new(),
+                            ..cur
+                        },
+                    )?;
+                } else {
+                    self.abort_share(&vol, Some(s.pid));
                 }
-                self.store.save(
-                    &vol,
-                    &Share {
-                        volume: String::new(),
-                        ..cur
-                    },
-                )?;
-            } else {
-                self.abort_share(&vol, Some(s.pid));
             }
             bail!(
                 "failed to NFS-mount volume backing store (see {})",
@@ -229,14 +274,68 @@ impl<'a> Shares<'a> {
         };
         self.store.save(&vol, &share)?;
         log!("share ready: {} -> volume '{vol}'", s.dir);
-        Ok(vol)
+        Ok((s, true))
     }
 
-    pub fn vol_mounted(&self, vol: &str) -> bool {
+    /// The NFS mount on a share volume's backing store is from the server on
+    /// `port` and reaches the directory with inode `ino` (see `mount_test`).
+    fn mount_current(&self, vol: &str, port: u16, ino: u64) -> bool {
         self.wslc.sh_quiet(&format!(
-            "grep -q ' {} nfs ' /proc/mounts",
-            volume_data(vol)
+            "T={}; {}",
+            volume_data(vol),
+            mount_test(port, ino)
         ))
+    }
+
+    /// Bring a share back before a container that uses it starts: its server,
+    /// on its recorded port when that is free, and the NFS mount on its
+    /// volume's backing store. Returns the port it is served on and whether
+    /// the mount had to be made again, or None if `vol` is no longer a share
+    /// with a volume (a `volume remove` got the lock first, say). See
+    /// `cmd::lifecycle`.
+    pub fn restore(&self, vol: &str) -> Result<Option<(u16, bool)>> {
+        let Some(s) = self.store.load(vol).filter(|s| !s.volume.is_empty()) else {
+            return Ok(None);
+        };
+        require_dir(vol, &s.dir)?;
+        let (served, remounted) = self.share_served(&s.dir, s.ro)?;
+        Ok(Some((served.port, remounted)))
+    }
+
+    /// Bring back the servers of the shares mounted on volumes whose server
+    /// is gone (`wsl --shutdown` stops them), each on its recorded port, which
+    /// the runtime VM's mounts still use and reconnect to. The mounts aren't
+    /// touched, so the runtime VM isn't asked anything. Problems are warnings:
+    /// the command that follows runs anyway.
+    pub fn revive_servers(&self) {
+        let dead: Vec<(String, Share)> = self
+            .store
+            .keys()
+            .into_iter()
+            .filter_map(|k| Some((self.store.load(&k)?, k)))
+            .filter(|(s, k)| !s.volume.is_empty() && self.healthy(k, s).is_none())
+            .map(|(s, k)| (k, s))
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
+        let _lock = match self.lock() {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("cannot bring back the NFS servers: {e}");
+                return;
+            }
+        };
+        for (key, s) in dead {
+            match require_dir(&key, &s.dir).and_then(|_| self.serve(&s.dir, s.ro)) {
+                Ok(sv) if Some(sv.port) != s.port => warn!(
+                    "share '{key}' is now served on port {}, as its port was taken: containers still using it must be restarted",
+                    sv.port
+                ),
+                Ok(_) => {}
+                Err(e) => warn!("{e}"),
+            }
+        }
     }
 
     /// Unmount the NFS mount on a share volume's backing store, if any. True
@@ -399,4 +498,14 @@ impl<'a> Shares<'a> {
         }
         Ok(())
     }
+}
+
+/// A share's directory must exist to be served again.
+fn require_dir(vol: &str, dir: &str) -> Result<()> {
+    if !Path::new(dir).is_dir() {
+        bail!(
+            "cannot bring back share '{vol}': its directory {dir} is missing. Mount it if it is on a drive that isn't mounted yet; if it is gone, remove the share and its containers with 'wslc volume remove {vol}'"
+        );
+    }
+    Ok(())
 }

@@ -31,6 +31,35 @@ pub fn reach_snippet(port: u16) -> String {
     )
 }
 
+/// Shell test for the runtime VM, with `$T` set to a volume's backing store:
+/// its NFS mount is from the server on `port` and reaches the directory whose
+/// inode is `ino`. A directory that was removed and created again (say, by a
+/// fresh clone) leaves the mount with a stale handle on the old one. `timeout`
+/// guards against a server that is gone, which a `hard` mount waits for.
+pub fn mount_test(port: u16, ino: u64) -> String {
+    format!(
+        "grep -q \" $T nfs [^ ]*,port={port}[, ]\" /proc/mounts && [ \"$(timeout 5 stat -c %i \"$T/.\" 2>/dev/null)\" = {ino} ]"
+    )
+}
+
+/// A `/proc/mounts` line of the runtime VM: the wslc volume whose backing store
+/// it NFS-mounts, and the server port it uses.
+pub fn volume_mount(line: &str) -> Option<(&str, u16)> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.len() < 4 || f[2] != "nfs" {
+        return None;
+    }
+    let vol = f[1]
+        .strip_prefix("/var/lib/docker/volumes/")?
+        .strip_suffix("/_data")?;
+    let port = f[3]
+        .split(',')
+        .find_map(|o| o.strip_prefix("port="))?
+        .parse()
+        .ok()?;
+    Some((vol, port))
+}
+
 /// Stable per-share key, also used as the wslc volume name. The read-only flag
 /// is folded into the hash so read-only and read-write shares of one
 /// directory get distinct volumes and servers (distinct export modes).
@@ -118,6 +147,20 @@ mod tests {
             vol_name_for("/home/craig/dev/copilot/wslg-wslc-access/demo/app", true),
             "wslcr_2e1bf6f9c7a0"
         );
+    }
+
+    #[test]
+    fn volume_mounts() {
+        let line = ":/home/me/my\\040dir /var/lib/docker/volumes/wslcr_bcb8507c92f3/_data nfs rw,relatime,vers=3,rsize=1048576,hard,proto=tcp,timeo=600,retrans=3,sec=sys,mountaddr=127.0.0.1,mountvers=3,mountport=12050,mountproto=tcp,local_lock=all,addr=127.0.0.1,port=12049 0 0";
+        assert_eq!(volume_mount(line), Some(("wslcr_bcb8507c92f3", 12049)));
+        for other in [
+            "overlay /var/lib/docker/overlay2/x/merged overlay rw 0 0",
+            ":/d /mnt/elsewhere nfs rw,port=12049 0 0",
+            ":/d /var/lib/docker/volumes/v/_data nfs rw,mountport=1 0 0",
+            "",
+        ] {
+            assert_eq!(volume_mount(other), None, "{other}");
+        }
     }
 
     #[test]
