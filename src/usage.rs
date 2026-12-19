@@ -15,14 +15,22 @@ Commands are handled as follows:
                      mount (-v /host:/ctr, --mount type=bind,...) is
                      transparently served over NFS instead of the slow default
                      virtiofs share. With --wslg, the container can also show
-                     GUI apps and play audio through WSLg (see below). Only
-                     options before the image are rewritten.
+                     GUI apps and play audio through WSLg (see below). Host
+                     files, missing -v sources, -e NAME, --env-file, --cidfile
+                     and --init get their docker meaning. Only options before
+                     the image are rewritten.
+  start, restart,    Drop-in for 'wslc [container] start'/'restart'/'exec': the
+  exec               NFS shares the container uses are brought back first (their
+                     servers, which 'wsl --shutdown' stops, and their mounts in
+                     the runtime VM, which a VM restart drops), then the command
+                     runs as given. exec's -e NAME and --env-file get their
+                     docker meaning, as for run.
   volume             Drop-in for 'wslc volume': 'remove' of a share volume
                      (wslcr_...) tears its NFS share down, and 'prune --all'
                      unmounts unused shares first; all else passes through.
                      Never remove share volumes with wslc.exe itself or with
                      'wslc --session ...': that deletes the host files.
-  <anything else>    Forwarded unchanged to 'wslc' (inspect, images, logs, exec,
+  <anything else>    Forwarded unchanged to 'wslc' (inspect, images, logs, stop,
                      ps/list, system, build, pull, help, --help, ...).
 
 wslc-remote-only commands. They all start with '_' so they can never collide

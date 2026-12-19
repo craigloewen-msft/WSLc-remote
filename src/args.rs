@@ -2,7 +2,9 @@
 //! NFS-backed guest volumes, and wslc-remote's own `--wslg` flag is taken out.
 //! Binds of WSLg's socket directories (`-v /tmp/.X11-unix:/tmp/.X11-unix
 //! -v /mnt/wslg:/mnt/wslg`, the usual docker recipe) can't work over NFS, so
-//! they are taken out too and turn WSLg on.
+//! they are taken out too and turn WSLg on. `--init` is taken out to be put
+//! back if wslc has it, and the values wslc.exe reads differently from docker
+//! (`-e`, `--env-file`, `--cidfile`) are handed to a callback (see `compat`).
 //!
 //! Only the options before the image are looked at; everything from the image
 //! on is the container's command line and is passed on untouched. Finding the
@@ -20,11 +22,43 @@ pub struct RunArgs {
     pub wslg: bool,
     /// The caller's binds of WSLg socket directories (which imply `wslg`).
     pub wslg_binds: Vec<SocketBind>,
+    /// The `--restart` policy, if one is given.
+    pub restart: Option<String>,
+    /// Where the `-e`/`--env` values are in `args`: the index, and where
+    /// `NAME[=VALUE]` starts in that argument (after `--env=` or `-e`).
+    pub env_values: Vec<(usize, usize)>,
+    /// `--init` (Some(true)) or `--init=false` (Some(false)), taken out.
+    pub init: Option<bool>,
 }
 
-/// Called with a host-path bind source and whether it is read-only. Returns
-/// the volume to use instead, or None to keep the source.
-pub type Nfsify<'a> = dyn FnMut(&str, bool) -> Result<Option<String>> + 'a;
+impl RunArgs {
+    /// `args` for the log, with the `-e NAME=VALUE` values masked: they are
+    /// often secrets (tokens, passwords).
+    pub fn for_log(&self) -> Vec<String> {
+        let mut shown = self.args.clone();
+        for &(i, at) in &self.env_values {
+            let a = &shown[i];
+            if let Some(eq) = a[at..].find('=') {
+                shown[i] = format!("{}=***", &a[..at + eq]);
+            }
+        }
+        shown
+    }
+}
+
+/// Called with a host-path bind source, whether it is read-only, and whether
+/// a missing source may be created (`-v`, as docker does, but not
+/// `--mount`). Returns the source to use instead (the NFS volume, or a file's
+/// Windows path), or None to keep it.
+pub type Nfsify<'a> = dyn FnMut(&str, bool, bool) -> Result<Option<String>> + 'a;
+
+/// Called with the long name and value of an option wslc.exe reads
+/// differently from docker (`TRANSLATED`). Returns the value to pass instead,
+/// or None to leave the option out.
+pub type Translate<'a> = dyn FnMut(&str, &str) -> Result<Option<String>> + 'a;
+
+/// Options whose values go through `Translate`.
+const TRANSLATED: &[&str] = &["env", "env-file", "cidfile"];
 
 /// Long options of `wslc run`/`create` that take a value. Any other long
 /// option is taken to be a switch: if a new wslc option does take a value,
@@ -75,10 +109,13 @@ const LONG_WITH_VALUE: &[&str] = &[
 const SHORT_WITH_VALUE: &str = "ehlmpuvw";
 
 /// Rewrite the arguments of `wslc run`/`create`.
-pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
+pub fn rewrite(args: &[String], nfsify: &mut Nfsify, translate: &mut Translate) -> Result<RunArgs> {
     let mut out = Vec::with_capacity(args.len());
     let mut wslg = false;
     let mut binds = Vec::new();
+    let mut restart = None;
+    let mut env_values = Vec::new();
+    let mut init = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--" || !a.starts_with('-') || a == "-" {
@@ -95,6 +132,16 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
             };
             if name == "wslg" && inline.is_none() {
                 wslg = true;
+                continue;
+            }
+            // A boolean switch in wslc and docker; any other value is left
+            // for wslc to reject.
+            if name == "init" {
+                match inline.map(str::to_ascii_lowercase).as_deref() {
+                    None | Some("true" | "1" | "t") => init = Some(true),
+                    Some("false" | "0" | "f") => init = Some(false),
+                    Some(_) => out.push(a.clone()),
+                }
                 continue;
             }
             if !LONG_WITH_VALUE.contains(&name) {
@@ -118,9 +165,25 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
                 "volume" => push_v(&mut out, None, v_spec(&value, nfsify, &mut binds)?),
                 "mount" => push_mount(&mut out, &value, nfsify, &mut binds)?,
                 _ => {
-                    out.push(a.clone());
-                    if inline.is_none() {
-                        out.push(value);
+                    if name == "restart" {
+                        restart = Some(value.clone());
+                    }
+                    let new = if TRANSLATED.contains(&name) {
+                        translate(name, &value)?
+                    } else {
+                        Some(value.clone())
+                    };
+                    let Some(new) = new else {
+                        continue;
+                    };
+                    match inline {
+                        Some(_) if new == value => out.push(a.clone()),
+                        Some(_) => out.push(format!("--{name}={new}")),
+                        None => out.extend([a.clone(), new]),
+                    }
+                    if name == "env" {
+                        let at = if inline.is_some() { "--env=".len() } else { 0 };
+                        env_values.push((out.len() - 1, at));
                     }
                 }
             }
@@ -149,20 +212,51 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
                 }
             }
         };
+        let switches = (at > 0).then(|| format!("-{}", &body[..at]));
         if opt == "v" {
-            let switches = (at > 0).then(|| format!("-{}", &body[..at]));
             push_v(&mut out, switches, v_spec(&value, nfsify, &mut binds)?);
+            continue;
+        }
+        let new = if opt == "e" {
+            translate("env", &value)?
         } else {
-            out.push(a.clone());
-            if attached.is_empty() {
-                out.push(value);
+            Some(value.clone())
+        };
+        match new {
+            Some(new) if new == value => {
+                out.push(a.clone());
+                if attached.is_empty() {
+                    out.push(value);
+                }
+                if opt == "e" {
+                    // `-e` is at 1 + at in `a`; an attached value starts after
+                    // it (and after a `=`, as in `-e=NAME=VALUE`).
+                    let skip = usize::from(attached.starts_with('='));
+                    let at = if attached.is_empty() {
+                        0
+                    } else {
+                        at + 2 + skip
+                    };
+                    env_values.push((out.len() - 1, at));
+                }
             }
+            // A changed value (only `-e`'s) is passed split, as wslc 3.0 reads it too.
+            Some(new) => {
+                out.extend(switches);
+                out.extend([format!("-{opt}"), new]);
+                env_values.push((out.len() - 1, 0));
+            }
+            // Left out: keep the switches before it.
+            None => out.extend(switches),
         }
     }
     Ok(RunArgs {
         args: out,
         wslg: wslg || !binds.is_empty(),
         wslg_binds: binds,
+        restart,
+        env_values,
+        init,
     })
 }
 
@@ -175,9 +269,9 @@ fn push_v(out: &mut Vec<String>, switches: Option<String>, spec: Option<String>)
     }
 }
 
-fn nfsify_host(src: &str, ro: bool, nfsify: &mut Nfsify) -> Result<Option<String>> {
+fn nfsify_host(src: &str, ro: bool, create: bool, nfsify: &mut Nfsify) -> Result<Option<String>> {
     if is_host_path(src) {
-        nfsify(src, ro)
+        nfsify(src, ro, create)
     } else {
         Ok(None)
     }
@@ -199,7 +293,7 @@ fn v_spec(spec: &str, nfsify: &mut Nfsify, binds: &mut Vec<SocketBind>) -> Resul
     }
     let opts = rest.split_once(':').map(|(_, o)| o).unwrap_or("");
     let ro = opts.split(',').any(|o| o == "ro");
-    Ok(Some(match nfsify_host(src, ro, nfsify)? {
+    Ok(Some(match nfsify_host(src, ro, true, nfsify)? {
         Some(vol) => format!("{vol}:{rest}"),
         None => spec.to_string(),
     }))
@@ -239,7 +333,7 @@ fn push_mount(
         binds.push(SocketBind { dir, dst });
         return Ok(());
     }
-    if let Some(vol) = nfsify_host(&src, ro, nfsify)? {
+    if let Some(vol) = nfsify_host(&src, ro, false, nfsify)? {
         src = vol;
     }
     push_v(out, None, Some(format!("{src}:{dst}")));
@@ -250,15 +344,156 @@ fn push_mount(
 mod tests {
     use super::*;
 
+    fn same(_: &str, v: &str) -> Result<Option<String>> {
+        Ok(Some(v.to_string()))
+    }
+
     fn run(args: &[&str]) -> (RunArgs, Vec<(String, bool)>) {
         let mut seen = Vec::new();
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let r = rewrite(&args, &mut |src, ro| {
-            seen.push((src.to_string(), ro));
-            Ok(Some(format!("VOL{}", seen.len())))
-        })
+        let r = rewrite(
+            &args,
+            &mut |src, ro, _| {
+                seen.push((src.to_string(), ro));
+                Ok(Some(format!("VOL{}", seen.len())))
+            },
+            &mut same,
+        )
         .unwrap();
         (r, seen)
+    }
+
+    #[test]
+    fn only_v_sources_may_be_created() {
+        let mut seen = Vec::new();
+        let args: Vec<String> = ["-v", "/a:/a", "--mount", "type=bind,src=/b,dst=/b", "img"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        rewrite(
+            &args,
+            &mut |src, _, create| {
+                seen.push((src.to_string(), create));
+                Ok(None)
+            },
+            &mut same,
+        )
+        .unwrap();
+        assert_eq!(seen, [("/a".to_string(), true), ("/b".to_string(), false)]);
+    }
+
+    #[test]
+    fn translated_values() {
+        // NAME gets a value, GONE is left out, and the files get the path
+        // wslc.exe should open; only the options before the image.
+        let args: Vec<String> = [
+            "-e",
+            "NAME",
+            "-ite",
+            "GONE",
+            "-eKEEP=1",
+            "-dteNAME",
+            "--env=GONE",
+            "--env-file",
+            "e.env",
+            "--cidfile=id",
+            "--name",
+            "x",
+            "img",
+            "-e",
+            "NAME",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut asked = Vec::new();
+        let r = rewrite(&args, &mut |_, _, _| Ok(None), &mut |name, v| {
+            asked.push(format!("{name}:{v}"));
+            Ok(match v {
+                "GONE" => None,
+                "NAME" => Some("NAME=v".to_string()),
+                "e.env" | "id" => Some(format!("W:\\{v}")),
+                _ => Some(v.to_string()),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            r.args,
+            [
+                "-e",
+                "NAME=v",
+                "-it",
+                "-eKEEP=1",
+                "-dt",
+                "-e",
+                "NAME=v",
+                "--env-file",
+                "W:\\e.env",
+                "--cidfile=W:\\id",
+                "--name",
+                "x",
+                "img",
+                "-e",
+                "NAME",
+            ]
+        );
+        assert_eq!(
+            asked,
+            [
+                "env:NAME",
+                "env:GONE",
+                "env:KEEP=1",
+                "env:NAME",
+                "env:GONE",
+                "env-file:e.env",
+                "cidfile:id"
+            ]
+        );
+        assert_eq!(
+            r.for_log(),
+            [
+                "-e",
+                "NAME=***",
+                "-it",
+                "-eKEEP=***",
+                "-dt",
+                "-e",
+                "NAME=***",
+                "--env-file",
+                "W:\\e.env",
+                "--cidfile=W:\\id",
+                "--name",
+                "x",
+                "img",
+                "-e",
+                "NAME",
+            ]
+        );
+    }
+
+    #[test]
+    fn init_is_taken_out() {
+        let init = |a: &[&str]| {
+            let (r, _) = run(a);
+            (r.init, r.args)
+        };
+        assert_eq!(
+            init(&["--init", "img"]),
+            (Some(true), vec!["img".to_string()])
+        );
+        assert_eq!(
+            init(&["--init=false", "img"]),
+            (Some(false), vec!["img".to_string()])
+        );
+        assert_eq!(
+            init(&["--init=T", "img"]),
+            (Some(true), vec!["img".to_string()])
+        );
+        assert_eq!(
+            init(&["--init=maybe", "img"]),
+            (None, vec!["--init=maybe".to_string(), "img".to_string()])
+        );
+        assert_eq!(init(&["img", "--init"]).0, None);
     }
 
     #[test]
@@ -361,6 +596,62 @@ mod tests {
     }
 
     #[test]
+    fn restart_policy() {
+        let policy = |a: &[&str]| run(a).0.restart;
+        assert_eq!(
+            policy(&["--restart", "always", "img"]).as_deref(),
+            Some("always")
+        );
+        assert_eq!(policy(&["--restart=no", "img"]).as_deref(), Some("no"));
+        assert_eq!(policy(&["img", "--restart", "always"]), None);
+    }
+
+    #[test]
+    fn env_values_are_masked_for_the_log() {
+        let args = [
+            "-e",
+            "A=1",
+            "--env",
+            "B",
+            "--env=C=2",
+            "-eD=3",
+            "-e=E=4",
+            "-ite",
+            "F=5",
+            "-itG=6",
+            "-dteH=7",
+            "--env=I",
+            "img",
+            "-e",
+            "J=8",
+        ];
+        let (r, _) = run(&args);
+        assert_eq!(r.args, args, "the real command keeps the values");
+        assert_eq!(
+            r.for_log(),
+            [
+                "-e",
+                "A=***",
+                "--env",
+                "B",
+                "--env=C=***",
+                "-eD=***",
+                "-e=E=***",
+                "-ite",
+                "F=***",
+                // Not an -e: `-itG=6` has no option that takes a value.
+                "-itG=6",
+                "-dteH=***",
+                "--env=I",
+                "img",
+                // The container's own command line is left alone.
+                "-e",
+                "J=8",
+            ]
+        );
+    }
+
+    #[test]
     fn wslg_is_consumed() {
         let (r, _) = run(&["--rm", "--wslg", "img", "xterm"]);
         assert_eq!(r.args, ["--rm", "img", "xterm"]);
@@ -400,20 +691,20 @@ mod tests {
     #[test]
     fn kept_when_nfsify_declines() {
         let args = vec!["-v".to_string(), "/nope:/x".to_string()];
-        let r = rewrite(&args, &mut |_, _| Ok(None)).unwrap();
+        let r = rewrite(&args, &mut |_, _, _| Ok(None), &mut same).unwrap();
         assert_eq!(r.args, ["-v", "/nope:/x"]);
     }
 
     #[test]
     fn errors() {
-        let mut never = |_: &str, _: bool| -> Result<Option<String>> { unreachable!() };
+        let mut never = |_: &str, _: bool, _: bool| -> Result<Option<String>> { unreachable!() };
         for args in [
             &["-v"][..],
             &["--rm", "-itv"],
             &["--mount", "type=bind,src=/a"],
         ] {
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            assert!(rewrite(&args, &mut never).is_err(), "{args:?}");
+            assert!(rewrite(&args, &mut never, &mut same).is_err(), "{args:?}");
         }
     }
 }

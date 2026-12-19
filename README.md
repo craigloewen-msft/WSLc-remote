@@ -70,6 +70,44 @@ Only options before the image are looked at: everything after it is the containe
 and is passed on untouched (`wslc run alpine grep -v foo` keeps its `-v`). So `-v`, `--mount`
 and `--wslg` have to come before the image.
 
+wslc.exe is a Windows program, so a few `run`/`create` options mean something else to it than to
+docker when it is started from WSL. wslc-remote gives them docker's meaning, so tools that run
+`docker run ...` through a docker → wslc shim work unchanged:
+
+- A host **file** (`-v ~/ca.crt:/ca.crt:ro`, or `--mount type=bind,...`) is bound by its Windows
+  path (`\\wsl.localhost\<distro>\...`, or `C:\...` under `/mnt/c`). Given the Linux path, wslc
+  would bind a new, empty directory of that name on the working directory's drive.
+- A missing `-v` source given as a path (`/...`, `./...`, `~/...`) is created in your distro as
+  a directory, as docker does; a missing `--mount` source is an error, as in docker. Sockets,
+  FIFOs and devices can't be bound from WSL, so they are refused.
+- `-e NAME` gives the container NAME's value from your environment. wslc.exe only sees its
+  Windows environment, so NAME goes to it through `WSLENV`, and the value never appears on a
+  command line or in the log. NAME is left out when it isn't set, and names Windows programs rely
+  on (`PATH`, `TEMP`, ...) are passed as `NAME=VALUE`.
+- `--env-file` and `--cidfile` take Linux paths, and an env file's `NAME` lines (without a value)
+  take NAME from your environment, as `-e NAME` does.
+- `--init` is passed on when your wslc has it (a later WSL release adds it). Until then the
+  container runs without an init, with a warning.
+
+`exec`'s `-e NAME` and `--env-file` work the same way.
+
+The command line wslc-remote logs shows `-e NAME=VALUE` values as `***`.
+
+`wslc start`, `restart` and `exec` (and their `container` forms) first bring back the shares the
+container uses, then run as given. A share's server runs in your distro, so `wsl --shutdown`
+stops it while the runtime VM keeps the mount and the container running: anything that touches the
+share waits for the server. A runtime VM restart (a reboot, `wslc system session terminate`)
+drops the mount instead, and a container started then would see an empty directory, with its
+writes staying in the VM. So `start` and `restart` serve each share again on the port it had,
+which the mount still uses and reconnects to (whatever was waiting carries on), and mount it
+again if the VM lost it, or if its directory was removed and created again (a fresh clone leaves
+the mount with a stale handle). `exec` runs in a container that has its mounts, so it only brings back
+the servers that are gone, on their ports, without asking the runtime VM anything.
+
+Containers with a restart policy (`--restart always`, `unless-stopped`, `on-failure`) are
+restarted by wslc 3.1+ itself when their session starts again, without wslc-remote, so they run on
+empty directories until you `wslc restart` them. `run` and `create` warn about it.
+
 `wslc volume remove` (or `rm`/`delete`) of a share volume (`wslcr_…`) tears down its NFS share.
 `wslc volume prune --all` first unmounts the shares no container uses, so the volumes it removes
 are empty; shares that survive are mounted again by their next `run`. All other `volume`
@@ -112,8 +150,8 @@ For each host bind mount, wslc-remote:
 3. rewrites your `-v /host/dir:/ctr` into `-v <volume>:/ctr` and execs the real `wslc`.
 
 The container sees an ordinary bind mount. Traffic goes over NFS on `127.0.0.1` through WSL
-localhost forwarding instead of virtiofs. Shares are reused across runs and torn down with their
-volume.
+localhost forwarding instead of virtiofs. Shares are reused across runs, brought back by
+`start`/`restart`/`exec` when their server or mount is gone, and torn down with their volume.
 
 ## GUI apps (WSLg)
 
@@ -223,10 +261,11 @@ The CLI tests in `tests/cli.rs` run the real binary against a stub `wslc.exe` an
 |---|---|
 | `main.rs` | dispatch: `[container] run`/`create`, `volume`, the `_` commands, and passthrough to `wslc.exe` |
 | `args.rs` | finds host binds in `-v`/`--volume`/`--mount` and `--wslg` before the image, and rewrites them (WSLg socket binds turn on `--wslg`) |
+| `compat.rs` | docker's meaning for host files, missing sources, `-e NAME`, `--env-file`, `--cidfile` and `--init` |
 | `share.rs` | serves a directory and mounts it on a guest volume; reuse, teardown, reconciliation |
 | `nfs.rs`, `state.rs` | unfsd command line, volume names, ports; per-share state files |
 | `wslg/` | `--wslg`: distro-side bridges, the in-VM relay and its `FROM scratch` image |
-| `cmd/` | `run`, `volume`, `_check`, `_serve`/`_unserve`/`_served` |
+| `cmd/` | `run`, `start`/`restart`/`exec` (`lifecycle`), `volume`, `_check`, `_serve`/`_unserve`/`_served` |
 | `wslc.rs`, `sys.rs`, `paths.rs`, `ui.rs`, `config.rs` | helpers for wslc.exe, processes, paths, output, env |
 
 Pushing a `v*` tag builds the static x86_64 and aarch64 binaries and publishes them as a GitHub

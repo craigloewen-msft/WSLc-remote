@@ -12,15 +12,27 @@ use std::time::Duration;
 
 const STUB_WSLC: &str = r#"#!/usr/bin/env bash
 # One line per call, arguments separated by '|'. Models just enough state:
-# $STUB_DIR/mounted (NFS mount present), volumes (one name per line), users
-# (output of `docker ps` for any volume filter); $STUB_UMOUNT_FAIL makes
-# unmounting fail.
+# $STUB_DIR/mounted (the NFS mount, as a /proc/mounts line) and mounted_ino
+# (the inode of the directory it reaches), volumes (one name per line), users
+# (output of `docker ps` for any volume filter), inspect (what the runtime VM
+# says of the containers `start` names); $STUB_UMOUNT_FAIL makes unmounting
+# fail.
 (IFS='|'; printf '%s\n' "$*") >>"$STUB_DIR/calls"
+printf '%s\n' "${WSLENV-}" >"$STUB_DIR/wslenv"
 cd "$STUB_DIR" || exit 1
 case "$*" in
-  *"mount -i -t nfs"*) touch mounted ;;
-  *umount*) [ -z "$STUB_UMOUNT_FAIL" ] && rm -f mounted ;;
-  *"/proc/mounts"*) [ -e mounted ] ;;
+  "run --help") cat help 2>/dev/null; true ;;
+  *"mount -i -t nfs"*)
+    [[ "$*" =~ volumes/([^/]+)/_data.*,port=([0-9]+) ]]
+    echo ":/d /var/lib/docker/volumes/${BASH_REMATCH[1]}/_data nfs rw,vers=3,port=${BASH_REMATCH[2]} 0 0" >mounted
+    re=' :([^ ]+) "\$T"$'; [[ "$*" =~ $re ]] && stat -c %i "${BASH_REMATCH[1]}" >mounted_ino ;;
+  *umount*) [ -z "$STUB_UMOUNT_FAIL" ] && rm -f mounted mounted_ino ;;
+  *"stat -c %i"*)
+    re=',port=([0-9]+)\[.* = ([0-9]+) \]'
+    [[ "$*" =~ $re ]] && grep -q ",port=${BASH_REMATCH[1]} " mounted 2>/dev/null \
+      && [ "$(cat mounted_ino)" = "${BASH_REMATCH[2]}" ] ;;
+  *"docker inspect --type container"*) cat inspect 2>/dev/null; echo @mounts; cat mounted 2>/dev/null; true ;;
+  *"/proc/mounts"*) [ -e mounted ] && cat mounted ;;
   "volume create --driver guest "*) echo "$5" >>volumes ;;
   "volume remove "*|"system session run docker volume rm "*)
     v="${*: -1}"; grep -vx "$v" volumes >volumes.new; mv volumes.new volumes ;;
@@ -28,6 +40,14 @@ case "$*" in
   "system session run docker ps -aq --filter volume="*) cat users 2>/dev/null; true ;;
   *) exit "${STUB_EXIT:-0}" ;;
 esac
+"#;
+
+/// WSL's `wslpath -w`, for machines without WSL: `/mnt/c/...` is `C:\...`,
+/// anything else is in a distro named Test.
+const STUB_WSLPATH: &str = r#"#!/usr/bin/env bash
+[ "$1" = -w ] || exit 1
+case "$2" in /mnt/c/*) p="C:${2#/mnt/c}" ;; *) p="//wsl.localhost/Test$2" ;; esac
+printf '%s\n' "${p//\//\\}"
 "#;
 
 // A native binary: wslc-remote checks /proc/PID/exe to tell whether a server
@@ -81,7 +101,9 @@ impl Env {
             std::env::temp_dir().join(format!("wslc-remote-it-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("proj")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
         write_exe(&root.join("wslc.exe"), STUB_WSLC);
+        write_exe(&root.join("bin/wslpath"), STUB_WSLPATH);
         build_stub_unfsd(&root.join("unfsd"));
         let base_port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -98,7 +120,12 @@ impl Env {
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_wslc"));
+        let path = std::env::var("PATH").unwrap_or_default();
         c.args(args)
+            .env(
+                "PATH",
+                format!("{}:{path}", self.root.join("bin").display()),
+            )
             .env("WSLC", self.root.join("wslc.exe"))
             .env("WSLC_REMOTE_UNFSD", self.root.join("unfsd"))
             .env("WSLC_REMOTE_STATE", self.root.join("state"))
@@ -131,6 +158,23 @@ impl Env {
             .unwrap()
             .parse()
             .unwrap()
+    }
+
+    /// What the runtime VM says of the containers `start` names.
+    fn inspect(&self, text: &str) {
+        fs::write(self.root.join("inspect"), text).unwrap();
+    }
+
+    fn port(&self, key: &str) -> String {
+        let s = self.state(key).unwrap();
+        s.lines()
+            .find_map(|l| l.strip_prefix("PORT="))
+            .unwrap()
+            .to_string()
+    }
+
+    fn clear_calls(&self) {
+        let _ = fs::remove_file(self.root.join("calls"));
     }
 }
 
@@ -350,9 +394,402 @@ fn passthrough_and_errors() {
         stderr(&o)
     );
 
-    let o = env.run(&["run", "-v", "/does/not/exist:/x", "img"]);
-    assert!(stderr(&o).contains("passing through: /does/not/exist"));
-    assert_eq!(env.calls().last().unwrap(), "run|-v|/does/not/exist:/x|img");
+    // As in docker: a missing source given as a relative name is an error
+    // (wslc.exe would bind a new directory of that name on the Windows drive).
+    let o = env.run(&["run", "-v", "rel/missing:/x", "img"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("bind source path does not exist: rel/missing"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!env.calls().iter().any(|c| c.starts_with("run|")));
+}
+
+fn win(path: &str) -> String {
+    format!(r"\\wsl.localhost\Test{}", path.replace('/', r"\"))
+}
+
+#[test]
+fn files_and_missing_sources_are_bound_as_in_docker() {
+    let Some(env) = Env::new("files") else {
+        return;
+    };
+    let proj = env.proj();
+    let crt = format!("{proj}/ca.crt");
+    fs::write(&crt, "x").unwrap();
+    let new = format!("{proj}/new/dir");
+
+    let o = env.run(&[
+        "run",
+        "-v",
+        &format!("{crt}:/c.crt:ro"),
+        "--mount",
+        &format!("type=bind,src={crt},dst=/d"),
+        "-v",
+        &format!("{new}:/n"),
+        "img",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(Path::new(&new).is_dir());
+    assert_eq!(
+        env.calls().last().unwrap(),
+        &format!(
+            "run|-v|{w}:/c.crt:ro|-v|{w}:/d|-v|{}:/n|img",
+            key_for(&new),
+            w = win(&crt)
+        )
+    );
+
+    // --mount doesn't create its source, as in docker.
+    let o = env.run(&[
+        "run",
+        "--mount",
+        &format!("type=bind,src={proj}/nope,dst=/x"),
+        "img",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("does not exist"), "{}", stderr(&o));
+}
+
+#[test]
+fn env_and_files_wslc_opens_get_their_docker_meaning() {
+    let Some(env) = Env::new("env") else {
+        return;
+    };
+    let proj = env.proj();
+    // A NAME line takes NAME from the environment too.
+    fs::write(format!("{proj}/e.env"), "FROMFILE\nA=1\n").unwrap();
+    let o = env
+        .cmd(&[
+            "run",
+            "-e",
+            "TOKEN",
+            "-ite",
+            "UNSET_X",
+            "-e",
+            "PATH",
+            "--env-file",
+            &format!("{proj}/e.env"),
+            "--cidfile=/tmp/id",
+            "img",
+        ])
+        .env("TOKEN", "s3cr3t")
+        .env("FROMFILE", "x")
+        .env("WSLENV", "USERPROFILE/p:TOKEN/u")
+        .env_remove("UNSET_X")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let path = std::env::var("PATH").unwrap_or_default();
+    let call = env.calls().last().unwrap().clone();
+    assert!(
+        call.starts_with("run|-e|TOKEN|-it|-e|PATH=")
+            && call.ends_with(&format!(
+                "|--env-file|{}|--cidfile={}|img",
+                win(&format!("{proj}/e.env")),
+                win("/tmp/id")
+            ))
+            && call.contains(&format!("{}:", env.root.join("bin").display()))
+            && path.split(':').all(|p| call.contains(p)),
+        "{call}"
+    );
+    // TOKEN's value reaches wslc.exe through WSLENV, never on its command line.
+    let wslenv = fs::read_to_string(env.root.join("wslenv")).unwrap();
+    assert_eq!(wslenv.trim(), "USERPROFILE/p:TOKEN:FROMFILE");
+    assert!(!call.contains("s3cr3t") && !stderr(&o).contains("s3cr3t"));
+}
+
+#[test]
+fn exec_env_gets_its_docker_meaning() {
+    let Some(env) = Env::new("execenv") else {
+        return;
+    };
+    let proj = env.proj();
+    let o = env
+        .cmd(&[
+            "container",
+            "exec",
+            "-e",
+            "TOKEN",
+            "-ite",
+            "UNSET_X",
+            "--env-file",
+            &format!("{proj}/e.env"),
+            "web",
+            "sh",
+            "-e",
+            "UNSET_X",
+        ])
+        .env("TOKEN", "s3cr3t")
+        .env_remove("WSLENV")
+        .env_remove("UNSET_X")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        env.calls().last().unwrap(),
+        &format!(
+            "container|exec|-e|TOKEN|-it|--env-file|{}|web|sh|-e|UNSET_X",
+            win(&format!("{proj}/e.env"))
+        )
+    );
+    let wslenv = fs::read_to_string(env.root.join("wslenv")).unwrap();
+    assert_eq!(wslenv.trim(), "TOKEN");
+
+    // Nothing to translate: passed on as given.
+    let o = env.run(&["exec", "-it", "web", "sh"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(env.calls().last().unwrap(), "exec|-it|web|sh");
+}
+
+#[test]
+fn init_is_passed_on_only_when_wslc_has_it() {
+    let Some(env) = Env::new("init") else {
+        return;
+    };
+    let o = env.run(&["run", "--init", "--rm", "img"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("no --init yet"), "{}", stderr(&o));
+    assert_eq!(env.calls().last().unwrap(), "run|--rm|img");
+
+    fs::write(
+        env.root.join("help"),
+        "  -h  --hostname             ...\n      --init                 Run an init ...\n",
+    )
+    .unwrap();
+    let o = env.run(&["run", "--init", "--rm", "img"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("no --init yet"));
+    assert_eq!(env.calls().last().unwrap(), "run|--init|--rm|img");
+}
+
+#[test]
+fn env_values_stay_out_of_the_log() {
+    let Some(env) = Env::new("envlog") else {
+        return;
+    };
+    let o = env.run(&["run", "-e", "TOKEN=s3cr3t", "--rm", "img", "env"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("wslc run -e TOKEN=*** --rm img env") && !err.contains("s3cr3t"),
+        "{err}"
+    );
+    // wslc.exe still gets the value.
+    assert_eq!(
+        env.calls().last().unwrap(),
+        "run|-e|TOKEN=s3cr3t|--rm|img|env"
+    );
+}
+
+fn mounts_again(calls: &[String]) -> bool {
+    calls.iter().any(|c| c.contains("mount -i -t nfs"))
+}
+
+#[test]
+fn start_brings_shares_back() {
+    let Some(env) = Env::new("start") else {
+        return;
+    };
+    let proj = env.proj();
+    let key = key_for(&proj);
+    let o = env.run(&[
+        "run",
+        "-d",
+        "--name",
+        "web",
+        "-v",
+        &format!("{proj}:/w"),
+        "img",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let (pid, port) = (env.pid(&key), env.port(&key));
+    env.inspect(&format!("@c web\n@d false {key} named\n"));
+
+    // All in place: the runtime VM is asked which shares the container uses,
+    // and whether the mount is current; then the real command.
+    env.clear_calls();
+    let o = env.run(&["start", "web"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let calls = env.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls[0].contains("docker inspect --type container"));
+    assert!(calls[1].contains("stat -c %i"));
+    assert_eq!(calls[2], "start|web");
+    assert_eq!(env.pid(&key), pid);
+
+    // The server is gone (`wsl --shutdown`): it comes back on its port, and
+    // the runtime VM's mount, which still uses that port, is kept.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    sleep(Duration::from_millis(300));
+    env.clear_calls();
+    let o = env.run(&["container", "start", "-a", "web"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let new_pid = env.pid(&key);
+    assert!(new_pid != pid && alive(new_pid));
+    assert_eq!(env.port(&key), port);
+    let calls = env.calls();
+    assert!(!mounts_again(&calls), "{calls:?}");
+    assert_eq!(calls.last().unwrap(), "container|start|-a|web");
+
+    // The mount is gone too (the runtime VM restarted): mounted again.
+    fs::remove_file(env.root.join("mounted")).unwrap();
+    env.clear_calls();
+    let o = env.run(&["restart", "-t", "1", "web"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let calls = env.calls();
+    assert!(mounts_again(&calls), "{calls:?}");
+    assert!(env.root.join("mounted").exists());
+    assert_eq!(calls.last().unwrap(), "restart|-t|1|web");
+
+    // `start` of a running container whose mount was lost (wslc restarted it
+    // by itself): mounted again, and the container is told to restart.
+    env.inspect(&format!("@c web\n@d true {key}\n"));
+    fs::remove_file(env.root.join("mounted")).unwrap();
+    let o = env.run(&["start", "web"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("was started without it") && stderr(&o).contains("wslc restart web"),
+        "{}",
+        stderr(&o)
+    );
+
+    // Its directory is removed and created again (a fresh clone, say): the
+    // mount's handle is stale, so it is mounted again, and a running container
+    // is told to restart.
+    let proj_path = env.root.join("proj");
+    fs::remove_dir_all(&proj_path).unwrap();
+    fs::create_dir(&proj_path).unwrap();
+    env.clear_calls();
+    let o = env.run(&["start", "web"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(mounts_again(&env.calls()), "{:?}", env.calls());
+    assert!(stderr(&o).contains("stale handle"), "{}", stderr(&o));
+
+    // Its port is taken once its server is gone: the share moves, and the
+    // running container, still on the old port, is told to restart.
+    let pid = env.pid(&key);
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    sleep(Duration::from_millis(300));
+    let taken = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    let o = env.run(&["start", "web"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_ne!(env.port(&key), port);
+    assert!(
+        stderr(&o).contains(&format!("it still uses port {port}, whose server is gone")),
+        "{}",
+        stderr(&o)
+    );
+    drop(taken);
+}
+
+#[test]
+fn exec_brings_a_gone_server_back() {
+    let Some(env) = Env::new("exec") else {
+        return;
+    };
+    let proj = env.proj();
+    let key = key_for(&proj);
+    let o = env.run(&[
+        "run",
+        "-d",
+        "--name",
+        "web",
+        "-v",
+        &format!("{proj}:/w"),
+        "img",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+
+    // Every server is up: nothing to do.
+    env.clear_calls();
+    assert!(env.run(&["exec", "web", "ls"]).status.success());
+    assert_eq!(env.calls(), ["exec|web|ls"]);
+
+    // A server is gone: it comes back on its port, which the mount still
+    // uses. The runtime VM isn't asked anything.
+    let (pid, port) = (env.pid(&key), env.port(&key));
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    sleep(Duration::from_millis(300));
+    env.clear_calls();
+    let o = env.run(&["exec", "-itu", "root", "web", "sh"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(alive(env.pid(&key)) && env.port(&key) == port);
+    assert_eq!(env.calls(), ["exec|-itu|root|web|sh"]);
+
+    // Its port is taken: it moves, the command still runs, and that is said.
+    unsafe { libc::kill(env.pid(&key), libc::SIGTERM) };
+    sleep(Duration::from_millis(300));
+    let taken = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    let o = env.run(&["container", "exec", "web", "ls"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("as its port was taken"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(env.calls().last().unwrap(), "container|exec|web|ls");
+    drop(taken);
+}
+
+#[test]
+fn restart_policy_with_shares_is_warned_about() {
+    let Some(env) = Env::new("policy") else {
+        return;
+    };
+    let proj = env.proj();
+    let warned = |args: &[&str]| {
+        let o = env.run(args);
+        assert!(o.status.success(), "{}", stderr(&o));
+        stderr(&o).contains("restarts this container by itself")
+    };
+    let bind = format!("{proj}:/w");
+    assert!(warned(&[
+        "run",
+        "-d",
+        "--restart",
+        "always",
+        "-v",
+        &bind,
+        "img"
+    ]));
+    assert!(warned(&[
+        "create",
+        "--restart=on-failure",
+        "-v",
+        &bind,
+        "img"
+    ]));
+    assert!(!warned(&["run", "-d", "--restart=no", "-v", &bind, "img"]));
+    assert!(!warned(&["run", "-d", "--restart", "always", "img"]));
+}
+
+#[test]
+fn start_refuses_a_share_it_has_no_record_of() {
+    let Some(env) = Env::new("unknown") else {
+        return;
+    };
+    let proj = env.proj();
+    assert!(env
+        .run(&["run", "-v", &format!("{proj}:/w"), "img"])
+        .status
+        .success());
+
+    // Its mount is gone and nothing here can bring it back: the container
+    // would start on an empty directory.
+    env.inspect("@c old\n@d false wslcr_000000000000\n");
+    env.clear_calls();
+    let o = env.run(&["start", "old"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("no record"), "{}", stderr(&o));
+    assert!(!env.calls().iter().any(|c| c == "start|old"));
+
+    // Containers without shares, and missing ones, start as given.
+    env.inspect("@c plain\n@d false named\n");
+    let o = env.run(&["start", "plain", "missing"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(env.calls().last().unwrap(), "start|plain|missing");
 }
 
 #[test]
