@@ -32,13 +32,16 @@ pub fn main(cfg: &Config, wslc: &Wslc, verb: &[&str], argv: &[String]) -> Result
     })?;
     drop(lock);
 
+    let mut shown = plan.for_log();
     let mut out = plan.args;
     if plan.wslg {
         let wslg = Wslg::new(cfg, wslc, false)?;
         wslg.up()?;
         // First, so the caller's own -e DISPLAY=... etc. still win.
-        out.splice(0..0, wslg.flags(&plan.wslg_binds));
+        let flags = wslg.flags(&plan.wslg_binds);
+        shown.splice(0..0, flags.iter().cloned());
+        out.splice(0..0, flags);
     }
-    log!("wslc {sub} {}", out.join(" "));
+    log!("wslc {sub} {}", shown.join(" "));
     Err(wslc.exec(verb.iter().map(|v| v.to_string()).chain(out)))
 }
