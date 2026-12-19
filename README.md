@@ -81,6 +81,10 @@ again if the VM lost it, or if its directory was removed and created again (a fr
 the mount with a stale handle). `exec` runs in a container that has its mounts, so it only brings back
 the servers that are gone, on their ports, without asking the runtime VM anything.
 
+Containers with a restart policy (`--restart always`, `unless-stopped`, `on-failure`) are
+restarted by wslc 3.1+ itself when their session starts again, without wslc-remote, so they run on
+empty directories until you `wslc restart` them. `run` and `create` warn about it.
+
 `wslc volume remove` (or `rm`/`delete`) of a share volume (`wslcr_…`) tears down its NFS share.
 `wslc volume prune --all` first unmounts the shares no container uses, so the volumes it removes
 are empty; shares that survive are mounted again by their next `run`. All other `volume`

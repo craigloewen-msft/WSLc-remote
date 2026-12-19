@@ -23,6 +23,8 @@ pub struct RunArgs {
     /// Where the `-e`/`--env` values are in `args`: the index, and where
     /// `NAME[=VALUE]` starts in that argument (after `--env=` or `-e`).
     pub env_values: Vec<(usize, usize)>,
+    /// The `--restart` policy, if one is given.
+    pub restart: Option<String>,
 }
 
 impl RunArgs {
@@ -98,6 +100,7 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
     let mut wslg = false;
     let mut binds = Vec::new();
     let mut env_values = Vec::new();
+    let mut restart = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--" || !a.starts_with('-') || a == "-" {
@@ -137,6 +140,9 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
                 "volume" => push_v(&mut out, None, v_spec(&value, nfsify, &mut binds)?),
                 "mount" => push_mount(&mut out, &value, nfsify, &mut binds)?,
                 _ => {
+                    if name == "restart" {
+                        restart = Some(value.clone());
+                    }
                     out.push(a.clone());
                     if inline.is_none() {
                         out.push(value);
@@ -198,6 +204,7 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
         wslg: wslg || !binds.is_empty(),
         wslg_binds: binds,
         env_values,
+        restart,
     })
 }
 
@@ -438,6 +445,17 @@ mod tests {
                 "J=8",
             ]
         );
+    }
+
+    #[test]
+    fn restart_policy() {
+        let policy = |a: &[&str]| run(a).0.restart;
+        assert_eq!(
+            policy(&["--restart", "always", "img"]).as_deref(),
+            Some("always")
+        );
+        assert_eq!(policy(&["--restart=no", "img"]).as_deref(), Some("no"));
+        assert_eq!(policy(&["img", "--restart", "always"]), None);
     }
 
     #[test]
