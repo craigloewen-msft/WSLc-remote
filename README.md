@@ -70,6 +70,25 @@ Only options before the image are looked at: everything after it is the containe
 and is passed on untouched (`wslc run alpine grep -v foo` keeps its `-v`). So `-v`, `--mount`
 and `--wslg` have to come before the image.
 
+wslc.exe is a Windows program, so a few `run`/`create` options mean something else to it than to
+docker when it is started from WSL. wslc-remote gives them docker's meaning, so tools that run
+`docker run ...` through a docker → wslc shim work unchanged:
+
+- A host **file** (`-v ~/ca.crt:/ca.crt:ro`, or `--mount type=bind,...`) is bound by its Windows
+  path (`\\wsl.localhost\<distro>\...`, or `C:\...` under `/mnt/c`). Given the Linux path, wslc
+  would bind a new, empty directory of that name on the working directory's drive.
+- A missing `-v` source given as a path (`/...`, `./...`, `~/...`) is created in your distro as
+  a directory, as docker does; a missing `--mount` source is an error, as in docker. Sockets,
+  FIFOs and devices can't be bound from WSL, so they are refused.
+- `-e NAME` gives the container NAME's value from your environment. wslc.exe only sees its
+  Windows environment, so NAME goes to it through `WSLENV`, and the value never appears on a
+  command line or in the log. NAME is left out when it isn't set, and names Windows programs rely
+  on (`PATH`, `TEMP`, ...) are passed as `NAME=VALUE`.
+- `--env-file` and `--cidfile` take Linux paths, and an env file's `NAME` lines (without a value)
+  take NAME from your environment, as `-e NAME` does.
+
+The command line wslc-remote logs shows `-e NAME=VALUE` values as `***`.
+
 `wslc start`, `restart` and `exec` (and their `container` forms) first bring back the shares the
 container uses, then run as given. A share's server runs in your distro, so `wsl --shutdown`
 stops it while the runtime VM keeps the mount and the container running: anything that touches the
@@ -238,6 +257,7 @@ The CLI tests in `tests/cli.rs` run the real binary against a stub `wslc.exe` an
 |---|---|
 | `main.rs` | dispatch: `[container] run`/`create`, `volume`, the `_` commands, and passthrough to `wslc.exe` |
 | `args.rs` | finds host binds in `-v`/`--volume`/`--mount` and `--wslg` before the image, and rewrites them (WSLg socket binds turn on `--wslg`) |
+| `compat.rs` | docker's meaning for host files, missing sources, `-e NAME`, `--env-file` and `--cidfile` |
 | `share.rs` | serves a directory and mounts it on a guest volume; reuse, teardown, reconciliation |
 | `nfs.rs`, `state.rs` | unfsd command line, volume names, ports; per-share state files |
 | `wslg/` | `--wslg`: distro-side bridges, the in-VM relay and its `FROM scratch` image |

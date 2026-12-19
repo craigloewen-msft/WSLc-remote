@@ -18,6 +18,7 @@ const STUB_WSLC: &str = r#"#!/usr/bin/env bash
 # says of the containers `start` names); $STUB_UMOUNT_FAIL makes unmounting
 # fail.
 (IFS='|'; printf '%s\n' "$*") >>"$STUB_DIR/calls"
+printf '%s\n' "${WSLENV-}" >"$STUB_DIR/wslenv"
 cd "$STUB_DIR" || exit 1
 case "$*" in
   *"mount -i -t nfs"*)
@@ -38,6 +39,14 @@ case "$*" in
   "system session run docker ps -aq --filter volume="*) cat users 2>/dev/null; true ;;
   *) exit "${STUB_EXIT:-0}" ;;
 esac
+"#;
+
+/// WSL's `wslpath -w`, for machines without WSL: `/mnt/c/...` is `C:\...`,
+/// anything else is in a distro named Test.
+const STUB_WSLPATH: &str = r#"#!/usr/bin/env bash
+[ "$1" = -w ] || exit 1
+case "$2" in /mnt/c/*) p="C:${2#/mnt/c}" ;; *) p="//wsl.localhost/Test$2" ;; esac
+printf '%s\n' "${p//\//\\}"
 "#;
 
 // A native binary: wslc-remote checks /proc/PID/exe to tell whether a server
@@ -91,7 +100,9 @@ impl Env {
             std::env::temp_dir().join(format!("wslc-remote-it-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("proj")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
         write_exe(&root.join("wslc.exe"), STUB_WSLC);
+        write_exe(&root.join("bin/wslpath"), STUB_WSLPATH);
         build_stub_unfsd(&root.join("unfsd"));
         let base_port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -108,7 +119,12 @@ impl Env {
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_wslc"));
+        let path = std::env::var("PATH").unwrap_or_default();
         c.args(args)
+            .env(
+                "PATH",
+                format!("{}:{path}", self.root.join("bin").display()),
+            )
             .env("WSLC", self.root.join("wslc.exe"))
             .env("WSLC_REMOTE_UNFSD", self.root.join("unfsd"))
             .env("WSLC_REMOTE_STATE", self.root.join("state"))
@@ -377,9 +393,110 @@ fn passthrough_and_errors() {
         stderr(&o)
     );
 
-    let o = env.run(&["run", "-v", "/does/not/exist:/x", "img"]);
-    assert!(stderr(&o).contains("passing through: /does/not/exist"));
-    assert_eq!(env.calls().last().unwrap(), "run|-v|/does/not/exist:/x|img");
+    // As in docker: a missing source given as a relative name is an error
+    // (wslc.exe would bind a new directory of that name on the Windows drive).
+    let o = env.run(&["run", "-v", "rel/missing:/x", "img"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("bind source path does not exist: rel/missing"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!env.calls().iter().any(|c| c.starts_with("run|")));
+}
+
+fn win(path: &str) -> String {
+    format!(r"\\wsl.localhost\Test{}", path.replace('/', r"\"))
+}
+
+#[test]
+fn files_and_missing_sources_are_bound_as_in_docker() {
+    let Some(env) = Env::new("files") else {
+        return;
+    };
+    let proj = env.proj();
+    let crt = format!("{proj}/ca.crt");
+    fs::write(&crt, "x").unwrap();
+    let new = format!("{proj}/new/dir");
+
+    let o = env.run(&[
+        "run",
+        "-v",
+        &format!("{crt}:/c.crt:ro"),
+        "--mount",
+        &format!("type=bind,src={crt},dst=/d"),
+        "-v",
+        &format!("{new}:/n"),
+        "img",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(Path::new(&new).is_dir());
+    assert_eq!(
+        env.calls().last().unwrap(),
+        &format!(
+            "run|-v|{w}:/c.crt:ro|-v|{w}:/d|-v|{}:/n|img",
+            key_for(&new),
+            w = win(&crt)
+        )
+    );
+
+    // --mount doesn't create its source, as in docker.
+    let o = env.run(&[
+        "run",
+        "--mount",
+        &format!("type=bind,src={proj}/nope,dst=/x"),
+        "img",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("does not exist"), "{}", stderr(&o));
+}
+
+#[test]
+fn env_and_files_wslc_opens_get_their_docker_meaning() {
+    let Some(env) = Env::new("env") else {
+        return;
+    };
+    let proj = env.proj();
+    // A NAME line takes NAME from the environment too.
+    fs::write(format!("{proj}/e.env"), "FROMFILE\nA=1\n").unwrap();
+    let o = env
+        .cmd(&[
+            "run",
+            "-e",
+            "TOKEN",
+            "-ite",
+            "UNSET_X",
+            "-e",
+            "PATH",
+            "--env-file",
+            &format!("{proj}/e.env"),
+            "--cidfile=/tmp/id",
+            "img",
+        ])
+        .env("TOKEN", "s3cr3t")
+        .env("FROMFILE", "x")
+        .env("WSLENV", "USERPROFILE/p:TOKEN/u")
+        .env_remove("UNSET_X")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let path = std::env::var("PATH").unwrap_or_default();
+    let call = env.calls().last().unwrap().clone();
+    assert!(
+        call.starts_with("run|-e|TOKEN|-it|-e|PATH=")
+            && call.ends_with(&format!(
+                "|--env-file|{}|--cidfile={}|img",
+                win(&format!("{proj}/e.env")),
+                win("/tmp/id")
+            ))
+            && call.contains(&format!("{}:", env.root.join("bin").display()))
+            && path.split(':').all(|p| call.contains(p)),
+        "{call}"
+    );
+    // TOKEN's value reaches wslc.exe through WSLENV, never on its command line.
+    let wslenv = fs::read_to_string(env.root.join("wslenv")).unwrap();
+    assert_eq!(wslenv.trim(), "USERPROFILE/p:TOKEN:FROMFILE");
+    assert!(!call.contains("s3cr3t") && !stderr(&o).contains("s3cr3t"));
 }
 
 fn mounts_again(calls: &[String]) -> bool {
