@@ -89,6 +89,8 @@ docker when it is started from WSL. wslc-remote gives them docker's meaning, so 
 - `--init` is passed on when your wslc has it (a later WSL release adds it). Until then the
   container runs without an init, with a warning.
 
+`exec`'s `-e NAME` and `--env-file` work the same way.
+
 The command line wslc-remote logs shows `-e NAME=VALUE` values as `***`.
 
 `wslc start`, `restart` and `exec` (and their `container` forms) first bring back the shares the

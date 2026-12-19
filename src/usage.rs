@@ -23,7 +23,8 @@ Commands are handled as follows:
   exec               NFS shares the container uses are brought back first (their
                      servers, which 'wsl --shutdown' stops, and their mounts in
                      the runtime VM, which a VM restart drops), then the command
-                     runs as given.
+                     runs as given. exec's -e NAME and --env-file get their
+                     docker meaning, as for run.
   volume             Drop-in for 'wslc volume': 'remove' of a share volume
                      (wslcr_...) tears its NFS share down, and 'prune --all'
                      unmounts unused shares first; all else passes through.
