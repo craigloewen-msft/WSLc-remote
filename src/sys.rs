@@ -144,7 +144,9 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         assert!(tcp_listening(port));
         drop(l);
-        assert!(!tcp_listening(port));
+        // Tests run in parallel, and another one (wslg::proxy's) can get this
+        // port for its own listener as soon as it is free: wait that out.
+        assert!(wait_until(Duration::from_secs(5), || !tcp_listening(port)));
     }
 
     #[test]
