@@ -15,8 +15,10 @@ Commands are handled as follows:
                      mount (-v /host:/ctr, --mount type=bind,...) is
                      transparently served over NFS instead of the slow default
                      virtiofs share. With --wslg, the container can also show
-                     GUI apps and play audio through WSLg (see below). Only
-                     options before the image are rewritten.
+                     GUI apps and play audio through WSLg (see below). Host
+                     files, missing -v sources, -e NAME, --env-file, --cidfile
+                     and --init get their docker meaning. Only options before
+                     the image are rewritten.
   volume             Drop-in for 'wslc volume': 'remove' of a share volume
                      (wslcr_...) tears its NFS share down, and 'prune --all'
                      unmounts unused shares first; all else passes through.

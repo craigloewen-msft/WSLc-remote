@@ -17,6 +17,7 @@
 
 mod args;
 mod cmd;
+mod compat;
 mod config;
 mod nfs;
 mod paths;

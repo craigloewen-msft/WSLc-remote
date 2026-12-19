@@ -71,6 +71,12 @@ fn logical_cwd() -> Option<PathBuf> {
 /// directory P, without resolving symlinks. Share keys are derived from it, so
 /// it must match what earlier (shell) versions of wslc-remote computed.
 pub fn logical_abs(p: &str) -> Option<PathBuf> {
+    logical_path(p).filter(|p| p.is_dir())
+}
+
+/// P made absolute (`~` is the home directory, a relative path starts at the
+/// working directory) and lexically normalized, whether or not it exists.
+pub fn logical_path(p: &str) -> Option<PathBuf> {
     if p.is_empty() {
         return None;
     }
@@ -90,7 +96,7 @@ pub fn logical_abs(p: &str) -> Option<PathBuf> {
             Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
         }
     }
-    out.is_dir().then_some(out)
+    Some(out)
 }
 
 /// Does a `-v` / `--mount` source refer to a host path rather than a named volume?
