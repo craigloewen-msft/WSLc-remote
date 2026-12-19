@@ -20,6 +20,24 @@ pub struct RunArgs {
     pub wslg: bool,
     /// The caller's binds of WSLg socket directories (which imply `wslg`).
     pub wslg_binds: Vec<SocketBind>,
+    /// Where the `-e`/`--env` values are in `args`: the index, and where
+    /// `NAME[=VALUE]` starts in that argument (after `--env=` or `-e`).
+    pub env_values: Vec<(usize, usize)>,
+}
+
+impl RunArgs {
+    /// `args` for the log, with the `-e NAME=VALUE` values masked: they are
+    /// often secrets (tokens, passwords).
+    pub fn for_log(&self) -> Vec<String> {
+        let mut shown = self.args.clone();
+        for &(i, at) in &self.env_values {
+            let a = &shown[i];
+            if let Some(eq) = a[at..].find('=') {
+                shown[i] = format!("{}=***", &a[..at + eq]);
+            }
+        }
+        shown
+    }
 }
 
 /// Called with a host-path bind source and whether it is read-only. Returns
@@ -79,6 +97,7 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
     let mut out = Vec::with_capacity(args.len());
     let mut wslg = false;
     let mut binds = Vec::new();
+    let mut env_values = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--" || !a.starts_with('-') || a == "-" {
@@ -122,6 +141,10 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
                     if inline.is_none() {
                         out.push(value);
                     }
+                    if name == "env" {
+                        let at = if inline.is_some() { "--env=".len() } else { 0 };
+                        env_values.push((out.len() - 1, at));
+                    }
                 }
             }
             continue;
@@ -157,12 +180,24 @@ pub fn rewrite(args: &[String], nfsify: &mut Nfsify) -> Result<RunArgs> {
             if attached.is_empty() {
                 out.push(value);
             }
+            if opt == "e" {
+                // `-e` is at 1 + at in `a`; an attached value starts after it
+                // (and after a `=`, as in `-e=NAME=VALUE`).
+                let skip = usize::from(attached.starts_with('='));
+                let at = if attached.is_empty() {
+                    0
+                } else {
+                    at + 2 + skip
+                };
+                env_values.push((out.len() - 1, at));
+            }
         }
     }
     Ok(RunArgs {
         args: out,
         wslg: wslg || !binds.is_empty(),
         wslg_binds: binds,
+        env_values,
     })
 }
 
@@ -358,6 +393,51 @@ mod tests {
             ]
         );
         assert_eq!(seen, [("/a".to_string(), true), ("/c".to_string(), false)]);
+    }
+
+    #[test]
+    fn env_values_are_masked_for_the_log() {
+        let args = [
+            "-e",
+            "A=1",
+            "--env",
+            "B",
+            "--env=C=2",
+            "-eD=3",
+            "-e=E=4",
+            "-ite",
+            "F=5",
+            "-itG=6",
+            "-dteH=7",
+            "--env=I",
+            "img",
+            "-e",
+            "J=8",
+        ];
+        let (r, _) = run(&args);
+        assert_eq!(r.args, args, "the real command keeps the values");
+        assert_eq!(
+            r.for_log(),
+            [
+                "-e",
+                "A=***",
+                "--env",
+                "B",
+                "--env=C=***",
+                "-eD=***",
+                "-e=E=***",
+                "-ite",
+                "F=***",
+                // Not an -e: `-itG=6` has no option that takes a value.
+                "-itG=6",
+                "-dteH=***",
+                "--env=I",
+                "img",
+                // The container's own command line is left alone.
+                "-e",
+                "J=8",
+            ]
+        );
     }
 
     #[test]
