@@ -26,7 +26,7 @@ case "$*" in
     echo ":/d /var/lib/docker/volumes/${BASH_REMATCH[1]}/_data nfs rw,vers=3,port=${BASH_REMATCH[2]} 0 0" >mounted
     re=' :([^ ]+) "\$T"$'; [[ "$*" =~ $re ]] && stat -c %i "${BASH_REMATCH[1]}" >mounted_ino ;;
   *umount*) [ -z "$STUB_UMOUNT_FAIL" ] && rm -f mounted mounted_ino ;;
-  *"stat -c %i"*)
+  *"stat --cached=never -c %i"*)
     re=',port=([0-9]+)\[.* = ([0-9]+) \]'
     [[ "$*" =~ $re ]] && grep -q ",port=${BASH_REMATCH[1]} " mounted 2>/dev/null \
       && [ "$(cat mounted_ino)" = "${BASH_REMATCH[2]}" ] ;;
@@ -531,7 +531,7 @@ fn start_brings_shares_back() {
     let calls = env.calls();
     assert_eq!(calls.len(), 3, "{calls:?}");
     assert!(calls[0].contains("docker inspect --type container"));
-    assert!(calls[1].contains("stat -c %i"));
+    assert!(calls[1].contains("stat --cached=never -c %i"));
     assert_eq!(calls[2], "start|web");
     assert_eq!(env.pid(&key), pid);
 
@@ -574,9 +574,13 @@ fn start_brings_shares_back() {
     // Its directory is removed and created again (a fresh clone, say): the
     // mount's handle is stale, so it is mounted again, and a running container
     // is told to restart.
+    // The new one is made before the old one goes, so it can't get its inode
+    // number back (a real server rejects the stale handle then too).
     let proj_path = env.root.join("proj");
-    fs::remove_dir_all(&proj_path).unwrap();
+    let old = env.root.join("proj.old");
+    fs::rename(&proj_path, &old).unwrap();
     fs::create_dir(&proj_path).unwrap();
+    fs::remove_dir_all(&old).unwrap();
     env.clear_calls();
     let o = env.run(&["start", "web"]);
     assert!(o.status.success(), "{}", stderr(&o));
