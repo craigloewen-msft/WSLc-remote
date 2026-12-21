@@ -87,6 +87,8 @@ docker when it is started from WSL. wslc-remote gives them docker's meaning, so 
 - `--env-file` and `--cidfile` take Linux paths, and an env file's `NAME` lines (without a value)
   take NAME from your environment, as `-e NAME` does.
 
+`exec`'s `-e NAME` and `--env-file` work the same way.
+
 The command line wslc-remote logs shows `-e NAME=VALUE` values as `***`.
 
 `wslc start`, `restart` and `exec` (and their `container` forms) first bring back the shares the
