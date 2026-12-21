@@ -34,11 +34,14 @@ pub fn reach_snippet(port: u16) -> String {
 /// Shell test for the runtime VM, with `$T` set to a volume's backing store:
 /// its NFS mount is from the server on `port` and reaches the directory whose
 /// inode is `ino`. A directory that was removed and created again (say, by a
-/// fresh clone) leaves the mount with a stale handle on the old one. `timeout`
-/// guards against a server that is gone, which a `hard` mount waits for.
+/// fresh clone) leaves the mount with a stale handle on the old one. It may
+/// even get the old inode number back; `--cached=never` asks the server, which
+/// then rejects the stale handle, rather than the client's attribute cache.
+/// `timeout` guards against a server that is gone, which a `hard` mount waits
+/// for.
 pub fn mount_test(port: u16, ino: u64) -> String {
     format!(
-        "grep -q \" $T nfs [^ ]*,port={port}[, ]\" /proc/mounts && [ \"$(timeout 5 stat -c %i \"$T/.\" 2>/dev/null)\" = {ino} ]"
+        "grep -q \" $T nfs [^ ]*,port={port}[, ]\" /proc/mounts && [ \"$(timeout 5 stat --cached=never -c %i \"$T/.\" 2>/dev/null)\" = {ino} ]"
     )
 }
 

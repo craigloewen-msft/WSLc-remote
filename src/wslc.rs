@@ -113,7 +113,22 @@ impl Wslc {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let e = Command::new(&self.exe).args(args).exec();
+        self.exec_env(args, None)
+    }
+
+    /// `exec`, with WSLENV (which variables Windows programs get from this
+    /// distro) set to `wslenv` for wslc.exe when given.
+    pub fn exec_env<I, S>(&self, args: I, wslenv: Option<&str>) -> Error
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(args);
+        if let Some(w) = wslenv {
+            cmd.env("WSLENV", w);
+        }
+        let e = cmd.exec();
         Error(format!("cannot run {}: {e}", self.exe.display()))
     }
 

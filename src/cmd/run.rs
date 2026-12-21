@@ -1,9 +1,10 @@
 //! `wslc run` / `wslc create`: NFS-ify host binds (and attach WSLg with
-//! `--wslg` or WSLg socket binds), then exec the real wslc.
+//! `--wslg` or WSLg socket binds), give docker's meaning to the options
+//! wslc.exe reads differently (see `compat`), then exec the real wslc.
 
 use crate::args;
+use crate::compat::{self, BindSource};
 use crate::config::Config;
-use crate::paths::logical_abs;
 use crate::share::Shares;
 use crate::sys::Lock;
 use crate::ui::Result;
@@ -21,18 +22,27 @@ pub fn main(cfg: &Config, wslc: &Wslc, verb: &[&str], argv: &[String]) -> Result
     shares.store.ensure()?;
     let mut lock: Option<Lock> = None;
     let mut shared = false;
-    let plan = args::rewrite(argv, &mut |src, ro| {
-        let Some(dir) = logical_abs(src).and_then(|p| p.into_os_string().into_string().ok()) else {
-            warn!("bind source is not an existing directory, passing through: {src}");
-            return Ok(None);
-        };
-        if lock.is_none() {
-            lock = Some(shares.lock()?);
-        }
-        let vol = shares.share(&dir, ro)?;
-        shared = true;
-        Ok(Some(vol))
-    })?;
+    let mut wslenv = Vec::new();
+    let plan = args::rewrite(
+        argv,
+        &mut |src, ro, create| {
+            let Some(source) = compat::bind_source(src, create)? else {
+                warn!("bind source is not a path wslc-remote can read, passing through: {src}");
+                return Ok(None);
+            };
+            let dir = match source {
+                BindSource::File(win) => return Ok(Some(win)),
+                BindSource::Dir(dir) => dir,
+            };
+            if lock.is_none() {
+                lock = Some(shares.lock()?);
+            }
+            let vol = shares.share(&dir, ro)?;
+            shared = true;
+            Ok(Some(vol))
+        },
+        &mut compat::translator(&mut wslenv),
+    )?;
     drop(lock);
 
     // wslc 3.1+ restarts such a container by itself when its session starts
@@ -54,5 +64,8 @@ pub fn main(cfg: &Config, wslc: &Wslc, verb: &[&str], argv: &[String]) -> Result
         out.splice(0..0, flags);
     }
     log!("wslc {sub} {}", shown.join(" "));
-    Err(wslc.exec(verb.iter().map(|v| v.to_string()).chain(out)))
+    Err(wslc.exec_env(
+        verb.iter().map(|v| v.to_string()).chain(out),
+        compat::wslenv_for(&wslenv).as_deref(),
+    ))
 }
