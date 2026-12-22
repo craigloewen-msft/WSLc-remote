@@ -31,7 +31,7 @@ pub fn main(cfg: &Config, wslc: &Wslc, verb: &[&str], argv: &[String]) -> Result
                 return Ok(None);
             };
             let dir = match source {
-                BindSource::File(win) => return Ok(Some(win)),
+                BindSource::File(win) | BindSource::Drive { win, .. } => return Ok(Some(win)),
                 BindSource::Dir(dir) => dir,
             };
             if lock.is_none() {

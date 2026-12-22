@@ -14,7 +14,9 @@ Commands are handled as follows:
   run, create        Drop-in for 'wslc [container] run'/'create': every host bind
                      mount (-v /host:/ctr, --mount type=bind,...) is
                      transparently served over NFS instead of the slow default
-                     virtiofs share. With --wslg, the container can also show
+                     virtiofs share. A directory on a Windows drive
+                     (/mnt/c/...) is bound by its Windows path instead, which
+                     is faster there. With --wslg, the container can also show
                      GUI apps and play audio through WSLg (see below). Host
                      files, missing -v sources, -e NAME, --env-file and
                      --cidfile get their docker meaning. Only options before

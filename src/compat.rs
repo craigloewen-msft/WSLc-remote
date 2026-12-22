@@ -5,6 +5,9 @@
 //! - A host file given by its Linux path is read as a Windows path on the
 //!   working directory's drive: wslc binds a new, empty directory of that name
 //!   (on C:, from /mnt/c). It is bound by its Windows path instead.
+//! - So is a directory on a Windows drive (/mnt/c/...): wslc shares it from
+//!   Windows itself, which is much faster than serving this distro's own share
+//!   of it (/mnt/c is one) over NFS.
 //! - A missing `-v` source is created here as a directory, as docker does,
 //!   rather than by wslc.exe on C:. Sockets, FIFOs and devices can't be bound
 //!   from this distro at all.
@@ -29,6 +32,9 @@ pub enum BindSource {
     Dir(String),
     /// A file's Windows path, which wslc.exe binds as it is.
     File(String),
+    /// A directory on a Windows drive (absolute, normalized) and its Windows
+    /// path, which wslc.exe binds as it is.
+    Drive { dir: String, win: String },
 }
 
 /// A host-path bind source as docker reads it. A missing one is created as a
@@ -43,7 +49,7 @@ pub fn bind_source(src: &str, create: bool) -> Result<Option<BindSource>> {
         return Ok(None);
     };
     match fs::metadata(&path) {
-        Ok(m) if m.is_dir() => Ok(Some(BindSource::Dir(abs))),
+        Ok(m) if m.is_dir() => Ok(Some(dir_source(abs))),
         Ok(m) if m.is_file() => Ok(Some(BindSource::File(win_path(&abs)?))),
         Ok(m) => {
             let t = m.file_type();
@@ -64,19 +70,30 @@ pub fn bind_source(src: &str, create: bool) -> Result<Option<BindSource>> {
             log!("creating bind source directory {abs}");
             fs::create_dir_all(&path)
                 .context(format!("cannot create bind source directory {abs}"))?;
-            Ok(Some(BindSource::Dir(abs)))
+            Ok(Some(dir_source(abs)))
         }
         Err(e) => bail!("cannot use bind source {src}: {e}"),
     }
 }
 
-fn is_windows_path(p: &str) -> bool {
+/// A directory on a Windows drive is bound by its Windows path (`C:\...`);
+/// any other one (in this distro, or one wslpath can't place) is served over
+/// NFS.
+fn dir_source(abs: String) -> BindSource {
+    match win_path(&abs) {
+        Ok(win) if is_drive_path(&win) => BindSource::Drive { dir: abs, win },
+        _ => BindSource::Dir(abs),
+    }
+}
+
+/// `C:\...` or `C:/...`.
+fn is_drive_path(p: &str) -> bool {
     let b = p.as_bytes();
-    p.starts_with(r"\\")
-        || (b.len() > 2
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'\\' | b'/'))
+    b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+fn is_windows_path(p: &str) -> bool {
+    p.starts_with(r"\\") || is_drive_path(p)
 }
 
 /// The path wslc.exe should get for the Linux path P of a file it opens
@@ -286,6 +303,8 @@ mod tests {
         for p in ["/c", "C:", "./x", "x:y"] {
             assert!(!is_windows_path(p), "{p}");
         }
+        assert!(is_drive_path(r"C:\") && is_drive_path("d:/x"));
+        assert!(!is_drive_path(r"\\wsl.localhost\D\f") && !is_drive_path(r"\\server\share"));
     }
 
     #[test]

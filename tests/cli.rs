@@ -46,10 +46,14 @@ esac
 "#;
 
 /// WSL's `wslpath -w`, for machines without WSL: `/mnt/c/...` is `C:\...`,
-/// anything else is in a distro named Test.
+/// `$STUB_DRIVE/...` is `D:\...`, anything else is in a distro named Test.
 const STUB_WSLPATH: &str = r#"#!/usr/bin/env bash
 [ "$1" = -w ] || exit 1
-case "$2" in /mnt/c/*) p="C:${2#/mnt/c}" ;; *) p="//wsl.localhost/Test$2" ;; esac
+case "$2" in
+  /mnt/c/*) p="C:${2#/mnt/c}" ;;
+  "${STUB_DRIVE:-/-}"/*) p="D:${2#"$STUB_DRIVE"}" ;;
+  *) p="//wsl.localhost/Test$2" ;;
+esac
 printf '%s\n' "${p//\//\\}"
 "#;
 
@@ -488,6 +492,52 @@ fn files_and_missing_sources_are_bound_as_in_docker() {
     ]);
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("does not exist"), "{}", stderr(&o));
+}
+
+#[test]
+fn windows_drive_directories_are_bound_by_their_windows_path() {
+    let Some(env) = Env::new("drive") else {
+        return;
+    };
+    let proj = env.proj();
+    // The stub wslpath places everything under STUB_DRIVE on drive D:.
+    let drive = format!("{proj}/drive");
+    fs::create_dir_all(format!("{drive}/src")).unwrap();
+    fs::create_dir_all(format!("{drive}/m")).unwrap();
+    fs::create_dir_all(format!("{proj}/here")).unwrap();
+
+    let o = env
+        .cmd(&[
+            "run",
+            "-v",
+            &format!("{drive}/src:/w:ro"),
+            "--mount",
+            &format!("type=bind,src={drive}/m,dst=/m,readonly"),
+            "-v",
+            &format!("{drive}/new dir:/n"),
+            "-v",
+            &format!("{proj}/here:/h"),
+            "img",
+        ])
+        .env("STUB_DRIVE", &drive)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    // A missing -v source is still created first.
+    assert!(Path::new(&format!("{drive}/new dir")).is_dir());
+    let here = key_for(&format!("{proj}/here"));
+    assert_eq!(
+        env.calls().last().unwrap(),
+        &format!(r"run|-v|D:\src:/w:ro|-v|D:\m:/m:ro|-v|D:\new dir:/n|-v|{here}:/h|img")
+    );
+    // Only the distro directory got a share.
+    let shares: Vec<_> = fs::read_dir(env.root.join("state/shares"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".env"))
+        .collect();
+    assert_eq!(shares, [format!("{here}.env")]);
 }
 
 #[test]
