@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crate::config::{Config, LOOPBACK};
 use crate::nfs::{alloc_port, mount_opts, reach_snippet, start_unfsd};
+use crate::notify::NOTIFY_GROUP;
 use crate::paths::{make_temp_dir, sh_quote};
 use crate::state::Store;
 use crate::sys;
@@ -105,25 +106,46 @@ fn probe_in(
         c.pass(&format!("runtime VM can reach this distro on {LOOPBACK}"));
         // On a fresh mount the client hasn't looked `probe` up, so Linux 6.12+
         // turns `>>` into an UNCHECKED CREATE, which a stock unfsd answers by
-        // truncating the file.
+        // truncating the file. And only an unfsd that knows change
+        // notifications tells their sender that a missing name exists.
         let script = format!(
-            "T=$(mktemp -d) || exit 1; mount -i -t nfs -o {opts} {src} \"$T\" || {{ rmdir \"$T\"; exit 1; }}; echo two >>\"$T/probe\"; rc=$?; umount -f \"$T\" 2>/dev/null || umount -l \"$T\"; rmdir \"$T\"; exit $rc",
+            "T=$(mktemp -d) || exit 1; mount -i -t nfs -o {opts} {src} \"$T\" || {{ rmdir \"$T\"; exit 1; }}; echo two >>\"$T/probe\"; rc=$?; setpriv --groups {NOTIFY_GROUP} test -e \"$T/.wslc-remote-notify\" && echo notify; umount -f \"$T\" 2>/dev/null || umount -l \"$T\"; rmdir \"$T\"; exit $rc",
             opts = mount_opts(port),
             src = sh_quote(&format!(":{dir_s}")),
         );
-        if !wslc.sh_quiet(&script) {
+        let out = wslc.session_output(["sh", "-c", script.as_str()]);
+        let reinstall = format!(
+            "it lacks wslc-remote's patch; re-run install.sh{}",
+            if cfg.unfsd_from_env {
+                " (or unset WSLC_REMOTE_UNFSD)"
+            } else {
+                ""
+            }
+        );
+        let Some(out) = out else {
             c.fail(&format!(
                 "runtime VM could not mount and write a test share (see {})",
                 log.display()
             ));
-        } else if fs::read_to_string(dir.join("probe")).is_ok_and(|s| s == "one\ntwo\n") {
+            let _ = server.kill();
+            let _ = server.wait();
+            return Ok(false);
+        };
+        if fs::read_to_string(dir.join("probe")).is_ok_and(|s| s == "one\ntwo\n") {
             c.pass("NFS server keeps existing files that are opened to append");
             passed = true;
         } else {
             c.fail(&format!(
-                "NFS server '{}' emptied an existing file opened to append — it lacks wslc-remote's patch; re-run install.sh{}",
-                unfsd.display(),
-                if cfg.unfsd_from_env { " (or unset WSLC_REMOTE_UNFSD)" } else { "" }
+                "NFS server '{}' emptied an existing file opened to append — {reinstall}",
+                unfsd.display()
+            ));
+        }
+        if out.contains("notify") {
+            c.pass("NFS server passes changes on to containers' file watchers");
+        } else {
+            c.fail(&format!(
+                "NFS server '{}' can't pass changes on to containers' file watchers — {reinstall}",
+                unfsd.display()
             ));
         }
     }

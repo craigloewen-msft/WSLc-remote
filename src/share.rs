@@ -13,6 +13,7 @@ use crate::config::{Config, LOOPBACK};
 use crate::nfs::{
     alloc_port, mount_opts, mount_test, reach_snippet, server_current, start_unfsd, vol_name_for,
 };
+use crate::notify::Notifier;
 use crate::paths::{logical_abs, sh_quote};
 use crate::state::{Share, Store};
 use crate::sys::{self, Lock};
@@ -35,7 +36,8 @@ pub struct Served {
     pub ro: bool,
 }
 
-fn volume_data(vol: &str) -> String {
+/// A volume's backing store in the runtime VM.
+pub fn volume_data(vol: &str) -> String {
     format!("/var/lib/docker/volumes/{vol}/_data")
 }
 
@@ -45,6 +47,14 @@ impl<'a> Shares<'a> {
             cfg,
             wslc,
             store: Store::new(cfg.state_dir.clone()),
+        }
+    }
+
+    /// The shares' change watchers (see `notify`).
+    pub fn notifier(&self) -> Notifier<'_> {
+        Notifier {
+            store: &self.store,
+            enabled: self.cfg.notify,
         }
     }
 
@@ -214,6 +224,7 @@ impl<'a> Shares<'a> {
                 s.dir,
                 s.port
             );
+            self.notifier().ensure(&vol, &s.dir, true);
             return Ok((s, false));
         }
 
@@ -274,6 +285,7 @@ impl<'a> Shares<'a> {
         };
         self.store.save(&vol, &share)?;
         log!("share ready: {} -> volume '{vol}'", s.dir);
+        self.notifier().ensure(&vol, &s.dir, true);
         Ok((s, true))
     }
 
@@ -306,8 +318,10 @@ impl<'a> Shares<'a> {
     /// is gone (`wsl --shutdown` stops them), each on its recorded port, which
     /// the runtime VM's mounts still use and reconnect to. The mounts aren't
     /// touched, so the runtime VM isn't asked anything. Problems are warnings:
-    /// the command that follows runs anyway.
+    /// the command that follows runs anyway. The shares' change watchers,
+    /// which stop with this distro too, are started again as well.
     pub fn revive_servers(&self) {
+        self.revive_watchers();
         let dead: Vec<(String, Share)> = self
             .store
             .keys()
@@ -338,6 +352,19 @@ impl<'a> Shares<'a> {
         }
     }
 
+    /// Start the change watcher of each share mounted on a volume whose watcher
+    /// isn't running; it ends at once if no running container uses the share.
+    fn revive_watchers(&self) {
+        let notifier = self.notifier();
+        for key in self.store.keys() {
+            if let Some(s) = self.store.load(&key) {
+                if !s.volume.is_empty() && Path::new(&s.dir).is_dir() {
+                    notifier.ensure(&key, &s.dir, false);
+                }
+            }
+        }
+    }
+
     /// Unmount the NFS mount on a share volume's backing store, if any. True
     /// only if it is verifiably gone.
     ///
@@ -361,6 +388,7 @@ impl<'a> Shares<'a> {
     /// (and recorded) so it can be removed later with `wslc volume rm`.
     fn abort_share(&self, vol: &str, pid: Option<i32>) {
         warn!("cleaning up partial share '{vol}'");
+        self.notifier().stop(vol);
         let unmounted = self.unmount_volume(vol);
         if let Some(pid) = pid {
             sys::terminate(pid);
@@ -380,8 +408,9 @@ impl<'a> Shares<'a> {
         }
     }
 
-    /// Stop a share's unfsd and forget the share.
+    /// Stop a share's unfsd (and its change watcher) and forget the share.
     pub fn stop_server(&self, key: &str) {
+        self.notifier().stop(key);
         let Some(s) = self.store.load(key) else {
             return;
         };
@@ -423,6 +452,7 @@ impl<'a> Shares<'a> {
             warn!("could not remove volume '{vol}' (a container may still use it)");
         }
         if s.served {
+            self.notifier().stop(vol);
             log!(
                 "keeping NFS server (pid {}): {} is still served for '_serve'",
                 s.pid.map(|p| p.to_string()).unwrap_or_default(),
@@ -461,8 +491,11 @@ impl<'a> Shares<'a> {
             else {
                 bail!("cannot list the containers using share volume '{key}'");
             };
-            if users.trim().is_empty() && !self.unmount_volume(&key) {
-                bail!("cannot unmount share volume '{key}'");
+            if users.trim().is_empty() {
+                self.notifier().stop(&key);
+                if !self.unmount_volume(&key) {
+                    bail!("cannot unmount share volume '{key}'");
+                }
             }
         }
         Ok(())
@@ -484,6 +517,7 @@ impl<'a> Shares<'a> {
                 continue;
             }
             if s.served {
+                self.notifier().stop(&key);
                 self.store.save(
                     &key,
                     &Share {

@@ -29,6 +29,8 @@ BIN_NAME="wslc"
 UNFS3_VERSION="${WSLC_REMOTE_UNFS3_VERSION:-0.11.0}"
 # The patched unfsd the installer builds; `wslc` uses only this one (or WSLC_REMOTE_UNFSD).
 UNFSD_NAME="wslc-remote-unfsd"
+# In the binary since the last patch was added: one without it is built again.
+UNFSD_MARKER="wslc-remote: change notifications"
 
 # The installer is normally piped into bash, so its own source arrives on stdin.
 # Nothing below may read stdin.
@@ -284,6 +286,156 @@ patch_unfs3_source() {
             sock = socket(PF_INET, SOCK_STREAM, 0);\
     }' \
     "$src/daemon.c" || return 1
+
+  # 3. Change notifications (see src/notify.rs). A file watcher in a container
+  #    only hears of what its own kernel does, so wslc-remote's notifier repeats
+  #    each change made in this distro through the NFS mount: it creates the new
+  #    file, removes the deleted one, sets the mtime of the edited one. The
+  #    change is made already, so the server only has to agree: it answers the
+  #    notifier, known by a supplementary group no one else has, as if it did
+  #    what was asked, and touches nothing.
+  cat >"$src/notify.h" <<'EOF' || return 1
+/* wslc-remote: requests from its change notifier. See install.sh. */
+#define NOTIFY_GID 1465076803   /* "WSLC" */
+#define NOTIFY_DIR_GID 1465076804       /* what is gone was a directory */
+
+static int has_group_id(struct svc_req *req, unsigned int gid)
+{
+    struct authunix_parms *auth = (struct authunix_parms *) req->rq_clntcred;
+    unsigned int i;
+
+    if (req->rq_cred.oa_flavor != AUTH_UNIX)
+        return 0;
+    for (i = 0; i < auth->aup_len; i++)
+        if ((unsigned int) auth->aup_gids[i] == gid)
+            return 1;
+    return 0;
+}
+
+#define notifying(req) has_group_id(req, NOTIFY_GID)
+
+#ifdef NOTIFY_OPS
+/* install.sh looks for this in the binary (UNFSD_MARKER). */
+static const char notify_marker[] __attribute__ ((used)) =
+    "wslc-remote: change notifications";
+
+/* Files as clients last left them: their watchers know of those changes. */
+static struct {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime;
+} notify_known[1024];
+
+static void notify_wrote(const char *path, struct svc_req *req)
+{
+    backend_statstruct buf;
+
+    if (notifying(req) || backend_lstat(path, &buf) == -1)
+        return;
+    notify_known[buf.st_ino % 1024].dev = buf.st_dev;
+    notify_known[buf.st_ino % 1024].ino = buf.st_ino;
+    notify_known[buf.st_ino % 1024].size = buf.st_size;
+    notify_known[buf.st_ino % 1024].mtime = buf.st_mtim;
+}
+
+/* SETATTR of what was edited here, unless a client did it. */
+static nfsstat3 notify_edited(const char *path)
+{
+    backend_statstruct buf;
+
+    if (backend_lstat(path, &buf) == -1)
+        return NFS3ERR_NOENT;
+    if (notify_known[buf.st_ino % 1024].dev == buf.st_dev &&
+        notify_known[buf.st_ino % 1024].ino == buf.st_ino &&
+        notify_known[buf.st_ino % 1024].size == buf.st_size &&
+        notify_known[buf.st_ino % 1024].mtime.tv_sec == buf.st_mtim.tv_sec &&
+        notify_known[buf.st_ino % 1024].mtime.tv_nsec == buf.st_mtim.tv_nsec)
+        return NFS3ERR_ACCES;
+    return NFS3_OK;
+}
+
+/* REMOVE, RMDIR or RENAME of what was deleted here. If it is there again, the
+   client must not take it for gone. */
+static nfsstat3 notify_gone(const char *obj)
+{
+    backend_statstruct buf;
+
+    return backend_lstat(obj, &buf) == -1 ? NFS3_OK : NFS3ERR_ACCES;
+}
+
+/* LOOKUP of what was deleted here: a handle and attributes to remove it by. */
+static nfsstat3 notify_missing(const char *dir, LOOKUP3args * argp,
+                               struct svc_req *req, char *fhbuf,
+                               LOOKUP3resok * ok)
+{
+    static uint64 count = 0;
+    backend_statstruct buf;
+    unfs3_fh_t *fh;
+
+    /* Unless it is a client's search for a free name, to rename an open file
+       to before removing it: that goes on until it finds one. */
+    if (strncmp(argp->what.name, ".nfs", 4) == 0 ||
+        backend_lstat(dir, &buf) == -1)
+        return NFS3ERR_NOENT;
+    buf.st_mode =
+        has_group_id(req, NOTIFY_DIR_GID) ? S_IFDIR | 0755 : S_IFREG | 0644;
+    buf.st_nlink = 1;
+    buf.st_size = 0;
+    buf.st_ino = (buf.st_ino ^ 0x5753000000000000ULL) + ++count;
+    fh = fh_extend(argp->what.dir, buf.st_dev, buf.st_ino, 0);
+    if (!fh)
+        return NFS3ERR_NAMETOOLONG;
+    ok->object = fh_encode(fh, fhbuf);
+    ok->obj_attributes = get_post_buf(buf, req);
+    return NFS3_OK;
+}
+
+/* MKNOD or MKDIR of what was created here: what is there now. */
+static nfsstat3 notify_created(nfs_fh3 dir, const char *obj,
+                               struct svc_req *req, post_op_fh3 * fh,
+                               post_op_attr * attr)
+{
+    backend_statstruct buf;
+
+    if (backend_lstat(obj, &buf) == -1)
+        return NFS3ERR_NOENT;
+    *fh = fh_extend_type(dir, obj, buf.st_mode & S_IFMT);
+    *attr = get_post_cached(req);
+    return NFS3_OK;
+}
+#endif
+EOF
+  # Each handler answers the notifier before it would act. In attr.c, the owner
+  # `-s` reports is the client's, so the notifier gets the last client's.
+  local ok='result\.status == NFS3_OK)' notify='    if (notifying(rqstp))\n        result.status ='
+  sed -i \
+    -e 's/^#include "Config\/exports\.h"$/&\n#define NOTIFY_OPS\n#include "notify.h"/' \
+    -e "/^SETATTR3res/,/^}/s/^    \(if ($ok\)\$/$notify notify_edited(path);\n    else \1/" \
+    -e "/^\(REMOVE\|RMDIR\)3res/,/^}/s/^    \(if ($ok {\)\$/$notify notify_gone(obj);\n    else \1/" \
+    -e "/^MKDIR3res/,/^}/s/^    \(if ($ok {\)\$/$notify notify_created(argp->where.dir, obj, rqstp,\n            \&result.MKDIR3res_u.resok.obj, \&result.MKDIR3res_u.resok.obj_attributes);\n    else \1/" \
+    -e "/^MKNOD3res/,/^}/s/^    \(if ($ok {\)\$/$notify notify_created(argp->where.dir, obj, rqstp,\n            \&result.MKNOD3res_u.resok.obj, \&result.MKNOD3res_u.resok.obj_attributes);\n    else \1/" \
+    -e '/^RENAME3res/,/^}/s/^\( *\)res = backend_rename(from_obj, to_obj);$/\1if (notifying(rqstp)) {\n\1    res = notify_gone(from_obj) == NFS3_OK ? 0 : -1;\n\1    errno = EACCES;\n\1} else\n\1    res = backend_rename(from_obj, to_obj);/' \
+    -e '/^LOOKUP3res/,/^}/s/^        if (res == -1)$/        if (res == -1 \&\& errno == ENOENT \&\& notifying(rqstp))\n            result.status = notify_missing(path, argp, rqstp, fhbuf,\n                \&result.LOOKUP3res_u.resok);\n        else if (res == -1)/' \
+    -e "/^CREATE3res/,/^}/s/^    \/\* Try to open the file \*\/\$/$notify NFS3ERR_ACCES;\n\n&/" \
+    -e '/^\(SETATTR\|WRITE\)3res/,/^}/s/^    \/\* overlaps with resfail \*\/$/    notify_wrote(path, rqstp);\n\n&/' \
+    -e '/^CREATE3res/,/^}/s/^    \/\* overlaps with resfail \*\/$/    notify_wrote(obj, rqstp);\n\n&/' \
+    "$src/nfs.c" || return 1
+  [[ "$(grep -c 'notifying(rqstp)' "$src/nfs.c") $(grep -c '^    notify_wrote(' "$src/nfs.c")" == "8 3" ]] || return 1
+  sed -i \
+    -e 's/^#include "Config\/exports\.h"$/&\n#include "notify.h"/' \
+    -e 's/^            req_gid = auth->aup_gid;$/&\n        }\n        {\n            static unsigned int last_uid = 0, last_gid = 0;\n\n            if (notifying(req)) {\n                req_uid = last_uid;\n                req_gid = last_gid;\n            } else {\n                last_uid = req_uid;\n                last_gid = req_gid;\n            }/' \
+    "$src/attr.c" || return 1
+  [[ "$(grep -c 'notifying(req)' "$src/attr.c")" == 1 ]] || return 1
+
+  # 4. Times in full. UNFS3 reports whole seconds, so a client that read a file
+  #    keeps what it has if the file is written again, at the same size, within
+  #    the second (a save, then a formatter's).
+  sed -i \
+    -e 's/^\(.*pre_op.*\.\([mc]\)time\.nseconds = \)0;$/\1st_cache.st_\2tim.tv_nsec;/' \
+    -e 's/^\(.*post_op.*\.\([amc]\)time\.nseconds = \)0;$/\1buf.st_\2tim.tv_nsec;/' \
+    "$src/attr.c" || return 1
+  [[ "$(grep -c 'nseconds = .*\.st_[amc]tim\.tv_nsec;' "$src/attr.c")" == 5 ]] || return 1
 }
 
 build_unfsd() {
@@ -325,8 +477,11 @@ build_unfsd() {
 UNFSD_OK=1
 if [[ "$SKIP_DEPS" == 1 ]]; then
   info "skipping dependency check (--skip-deps)"
-elif [[ -x "$UNFSD_PATH" ]]; then
+elif [[ -x "$UNFSD_PATH" ]] && grep -qaF "$UNFSD_MARKER" "$UNFSD_PATH"; then
   info "found $UNFSD_PATH"
+elif [[ -x "$UNFSD_PATH" ]]; then
+  info "$UNFSD_PATH lacks patches this version relies on: building it again"
+  build_unfsd || warn "keeping the old $UNFSD_PATH: file watchers in containers won't hear of changes made in this distro"
 elif ! build_unfsd; then
   # build_unfsd already explained why.
   UNFSD_OK=0

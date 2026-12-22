@@ -98,6 +98,20 @@ impl Store {
         self.state_dir.join(format!("{key}.exports"))
     }
 
+    /// The pid file and log of the share's change watcher (see `notify`).
+    pub fn notify_pid_path(&self, key: &str) -> PathBuf {
+        self.state_dir.join(format!("{key}.notify.pid"))
+    }
+
+    /// The pids of the commands a watcher waits for (see `Notifier::ensure`).
+    pub fn notify_wanted_path(&self, key: &str) -> PathBuf {
+        self.state_dir.join(format!("{key}.notify.wanted"))
+    }
+
+    pub fn notify_log_path(&self, key: &str) -> PathBuf {
+        self.state_dir.join(format!("{key}.notify.log"))
+    }
+
     pub fn lock_path(&self) -> PathBuf {
         self.state_dir.join("shares.lock")
     }
@@ -123,12 +137,15 @@ impl Store {
             .context(format!("cannot write {}", path.display()))
     }
 
-    /// Forget a share: its state, log and exports file.
+    /// Forget a share: its state, log and exports file, and its watcher's.
     pub fn forget(&self, key: &str) {
         for p in [
             self.env_path(key),
             self.log_path(key),
             self.exports_path(key),
+            self.notify_pid_path(key),
+            self.notify_wanted_path(key),
+            self.notify_log_path(key),
         ] {
             let _ = fs::remove_file(p);
         }

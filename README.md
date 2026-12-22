@@ -42,7 +42,9 @@ from a clone: it builds the clone with `cargo` (see [Development](#development))
   client opens an existing file with `O_CREAT` (`>>`, lock files, SQLite) and hasn't looked
   the name up yet, it sends an `UNCHECKED` CREATE. Stock UNFS3 answers that by truncating
   the file. The installer patches UNFS3 to truncate only when the client asks for size 0,
-  as RFC 1813 says. `wslc _check` tests for this.
+  as RFC 1813 says. `wslc _check` tests for this. The patches also report file times in full (stock
+  UNFS3 reports whole seconds, so a container can miss a second save within one) and answer the
+  [change notifications](#file-change-notifications).
 
 ## Usage
 
@@ -151,6 +153,32 @@ The container sees an ordinary bind mount. Traffic goes over NFS on `127.0.0.1` 
 localhost forwarding instead of virtiofs. Shares are reused across runs, brought back by
 `start`/`restart`/`exec` when their server or mount is gone, and torn down with their volume.
 
+## File change notifications
+
+A file watcher in a container (Vite, webpack, nodemon, `tsc --watch`, ...) uses inotify, and the
+runtime VM's inotify only reports what the VM itself changes. Edits made in your distro (your
+editor, `git checkout`) arrive over NFS, which carries no change notifications, so without help
+the watcher never hears about them and a dev server keeps serving the old code. wslc's own
+virtiofs share has the same limit. With docker in your distro, containers and files shared one
+kernel, so this worked without polling.
+
+So each share gets a watcher in your distro: a background `wslc _notify` process that follows the
+directory with inotify (skipping `.git` and `node_modules`) and repeats each change in the runtime
+VM, through the share's NFS mount. It creates what was created, removes what was deleted and sets
+the mtime of what was edited, so the VM reports each to the containers' watchers as what it is
+(`IN_CREATE`, `IN_DELETE`, `IN_MODIFY`; a rename is a deletion and a creation). None of that reaches
+your files. The change is made already, and wslc-remote's patched UNFS3 knows these requests by a
+group they carry: it answers them as if it had done what was asked, and touches nothing. Contents,
+mode, mtime and ctime stay as they are. Changes a container makes are reported there as usual, and
+an edit isn't reported twice.
+
+The watcher runs while a running container uses the share, started by `run`, `start` and `restart`
+(and by `exec`, after `wsl --shutdown`), and ends about 20 seconds after the last one stops, so it
+doesn't keep the runtime VM up. Its log is `$WSLC_REMOTE_STATE/<volume>.notify.log`. It needs the
+UNFS3 this version builds: with an older one it does nothing (`wslc _check` tells), and
+`install.sh` builds it again. Set `WSLC_REMOTE_NOTIFY=0` to turn it off, for example if your
+watchers poll.
+
 ## GUI apps (WSLg)
 
 Add `--wslg` to `run` or `create` and the container can show windows and play audio through WSLg,
@@ -223,6 +251,7 @@ apps on localhost.
 | `WSLC_REMOTE_BASE_PORT` | `12049` | first port in the range used for NFS servers |
 | `WSLC_REMOTE_STATE` | `~/.local/state/wslc-remote` | share state, logs, exports |
 | `WSLC_REMOTE_WSLG_PORT` | `12300` | first of the 3 ports used by `--wslg` (X11, PulseAudio, Wayland); give each distro its own |
+| `WSLC_REMOTE_NOTIFY` | `1` | `0` turns off the [change watchers](#file-change-notifications) of new and restarted shares |
 
 The installer also takes `--dir DIR`, `--ref TAG` (a release tag; default `latest`) and
 `--skip-deps`.
@@ -262,6 +291,7 @@ The CLI tests in `tests/cli.rs` run the real binary against a stub `wslc.exe` an
 | `compat.rs` | docker's meaning for host files, missing sources, `-e NAME`, `--env-file` and `--cidfile` |
 | `share.rs` | serves a directory and mounts it on a guest volume; reuse, teardown, reconciliation |
 | `nfs.rs`, `state.rs` | unfsd command line, volume names, ports; per-share state files |
+| `notify.rs` | a share's change watcher: inotify here, repeated in the runtime VM without touching the files |
 | `wslg/` | `--wslg`: distro-side bridges, the in-VM relay and its `FROM scratch` image |
 | `cmd/` | `run`, `start`/`restart`/`exec` (`lifecycle`), `volume`, `_check`, `_serve`/`_unserve`/`_served` |
 | `wslc.rs`, `sys.rs`, `paths.rs`, `ui.rs`, `config.rs` | helpers for wslc.exe, processes, paths, output, env |

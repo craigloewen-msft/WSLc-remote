@@ -31,6 +31,9 @@ pub struct Config {
     pub unfsd_from_env: bool,
     pub state_dir: PathBuf,
     base_port: Option<String>,
+    /// Pass changes made in this distro on to the containers' file watchers
+    /// (see `notify`); off with WSLC_REMOTE_NOTIFY=0.
+    pub notify: bool,
 }
 
 fn var(name: &str) -> Option<OsString> {
@@ -80,12 +83,16 @@ impl Config {
             });
 
         let base_port = var("WSLC_REMOTE_BASE_PORT").map(|v| v.to_string_lossy().into_owned());
+        let notify = var("WSLC_REMOTE_NOTIFY").map_or(true, |v| {
+            !matches!(v.to_str(), Some("0" | "false" | "no" | "off"))
+        });
         Ok(Config {
             wslc,
             unfsd,
             unfsd_from_env,
             state_dir,
             base_port,
+            notify,
         })
     }
 
