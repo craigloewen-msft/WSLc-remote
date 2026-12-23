@@ -174,10 +174,11 @@ an edit isn't reported twice.
 
 The watcher runs while a running container uses the share, started by `run`, `start` and `restart`
 (and by `exec`, after `wsl --shutdown`), and ends about 20 seconds after the last one stops, so it
-doesn't keep the runtime VM up. Its log is `$WSLC_REMOTE_STATE/<volume>.notify.log`. It needs the
-UNFS3 this version builds: with an older one it does nothing (`wslc _check` tells), and
-`install.sh` builds it again. Set `WSLC_REMOTE_NOTIFY=0` to turn it off, for example if your
-watchers poll.
+doesn't keep the runtime VM up. Closing the terminal doesn't end it, unless WSL was started as
+administrator and that terminal wasn't, or the other way round. Its log is
+`$WSLC_REMOTE_STATE/<volume>.notify.log`. It needs the UNFS3 this version builds: with an older one
+it does nothing (`wslc _check` tells), and `install.sh` builds it again. Set `WSLC_REMOTE_NOTIFY=0`
+to turn it off, for example if your watchers poll.
 
 ## GUI apps (WSLg)
 

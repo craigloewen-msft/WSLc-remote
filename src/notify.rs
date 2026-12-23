@@ -74,6 +74,9 @@ const MASK: u32 = libc::IN_MODIFY
 pub const NOTIFY_GROUP: &str = "1465076803";
 const NOTIFY_DIR_GROUP: &str = "1465076804";
 
+/// Names the socket through which Windows programs are started.
+const INTEROP: &str = "WSL_INTEROP";
+
 /// How often a watcher looks whether the commands it waits for still run.
 const WAIT: Duration = Duration::from_secs(1);
 
@@ -502,6 +505,44 @@ impl Replay {
     }
 }
 
+/// The rights (integrity level) that Windows programs get when they are started
+/// through the interop socket `interop`. None if that can't be told in time.
+fn windows_rights(interop: &Path) -> Option<String> {
+    let whoami = r"%SystemRoot%\System32\whoami.exe";
+    let out = Command::new("timeout")
+        .args(["5", "cmd.exe", "/d", "/c", whoami, "/groups"])
+        .env(INTEROP, interop)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let out = String::from_utf8_lossy(&out.stdout);
+    let (_, level) = out.split_once("S-1-16-")?;
+    Some(level.chars().take_while(char::is_ascii_digit).collect())
+}
+
+/// Go on when the terminal closes. The Windows programs started from it are
+/// served by its wsl.exe, and cut off with that: REPLAY ends, and a call that
+/// is under way never returns. Those started through init's interop socket
+/// last as long as the distro. Its rights are those WSL was started with, and
+/// wslc keeps a session of its own for administrators, so it is of no use if
+/// this terminal's are others.
+fn outlive_terminal() {
+    let Some(own) = std::env::var_os(INTEROP).map(PathBuf::from) else {
+        return;
+    };
+    let init = own.with_file_name("1_interop");
+    if !init.exists() {
+        return;
+    }
+    match (windows_rights(&own), windows_rights(&init)) {
+        (Some(own), Some(init)) if own != init => eprintln!(
+            "WSL was started with other rights than this terminal's: changes are passed on until it closes"
+        ),
+        _ => std::env::set_var(INTEROP, init),
+    }
+}
+
 /// `wslc _notify KEY DIR`: replay the changes made in DIR on the share volume
 /// KEY while a running container uses it, until DIR goes away, or the watcher
 /// is stopped.
@@ -516,6 +557,7 @@ pub fn main(cfg: &Config, wslc: &Wslc, args: &[String]) -> Result<i32> {
     };
     let (tx, events) = mpsc::channel();
     let mut tree = Tree::new(Path::new(dir)).context(format!("cannot watch {dir}"))?;
+    outlive_terminal();
     let tree_tx = tx.clone();
     thread::spawn(move || loop {
         let mut changed = Changes::new();

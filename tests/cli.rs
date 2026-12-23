@@ -17,13 +17,14 @@ const STUB_WSLC: &str = r#"#!/usr/bin/env bash
 # (output of `docker ps` for any volume filter), inspect (what the runtime VM
 # says of the containers `start` names), notified (what a share's change
 # watcher replays in the runtime VM), unused (no running container uses it); $STUB_UMOUNT_FAIL makes unmounting fail.
-# A change watcher runs on its own, so its calls go to watcher_calls instead.
+# A change watcher runs on its own, so its calls go to watcher_calls instead,
+# and the interop socket it uses to watcher_interop.
 case "$*" in *"read -r -d"*) log=watcher_calls ;; *) log=calls ;; esac
 (IFS='|'; printf '%s\n' "$*") >>"$STUB_DIR/$log"
 printf '%s\n' "${WSLENV-}" >"$STUB_DIR/wslenv"
 cd "$STUB_DIR" || exit 1
 case "$*" in
-  *"read -r -d"*) [ -e unused ] || cat >>notified ;;
+  *"read -r -d"*) printf '%s' "${WSL_INTEROP-}" >watcher_interop; [ -e unused ] || cat >>notified ;;
   *"mount -i -t nfs"*)
     [[ "$*" =~ volumes/([^/]+)/_data.*,port=([0-9]+) ]]
     echo ":/d /var/lib/docker/volumes/${BASH_REMATCH[1]}/_data nfs rw,vers=3,port=${BASH_REMATCH[2]} 0 0" >mounted
@@ -50,6 +51,12 @@ const STUB_WSLPATH: &str = r#"#!/usr/bin/env bash
 [ "$1" = -w ] || exit 1
 case "$2" in /mnt/c/*) p="C:${2#/mnt/c}" ;; *) p="//wsl.localhost/Test$2" ;; esac
 printf '%s\n' "${p//\//\\}"
+"#;
+
+/// `cmd.exe /d /c whoami.exe /groups`: an interop socket here is a file with
+/// the integrity level that programs started through it get.
+const STUB_CMD: &str = r#"#!/usr/bin/env bash
+echo "Mandatory Label\\Level Label S-1-16-$(cat "$WSL_INTEROP") "
 "#;
 
 // A native binary: wslc-remote checks /proc/PID/exe to tell whether a server
@@ -133,7 +140,8 @@ impl Env {
             .env("WSLC_REMOTE_STATE", self.root.join("state"))
             .env("WSLC_REMOTE_BASE_PORT", self.base_port.to_string())
             .env("STUB_DIR", &self.root)
-            .env("NO_COLOR", "1");
+            .env("NO_COLOR", "1")
+            .env_remove("WSL_INTEROP");
         c
     }
 
@@ -815,6 +823,42 @@ fn changes_in_the_distro_are_replayed_for_containers() {
     assert!(!pid_file.exists());
     assert!(env.run(&["exec", "web", "ls"]).status.success());
     assert!(!pid_file.exists());
+}
+
+#[test]
+fn watchers_outlive_the_terminal() {
+    let Some(env) = Env::new("terminal") else {
+        return;
+    };
+    write_exe(&env.root.join("bin/cmd.exe"), STUB_CMD);
+    let (own, init) = (env.root.join("7_interop"), env.root.join("1_interop"));
+    fs::write(&own, "8192").unwrap();
+    // The socket that the watcher of a new share starts wslc.exe through.
+    let used_by = |dir: &str| {
+        let proj = env.root.join(dir);
+        fs::create_dir(&proj).unwrap();
+        let used = env.root.join("watcher_interop");
+        let _ = fs::remove_file(&used);
+        let o = env
+            .cmd(&["run", "-v", &format!("{}:/w", proj.display()), "img"])
+            .env("WSL_INTEROP", &own)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        for _ in 0..100 {
+            match fs::read_to_string(&used) {
+                Ok(s) if !s.is_empty() => return PathBuf::from(s),
+                _ => sleep(Duration::from_millis(100)),
+            }
+        }
+        panic!("no watcher for {dir}");
+    };
+    assert_eq!(used_by("no-init"), own);
+    // Init's lasts, but wslc has another session for an administrator's.
+    fs::write(&init, "12288").unwrap();
+    assert_eq!(used_by("other-rights"), own);
+    fs::write(&init, "8192").unwrap();
+    assert_eq!(used_by("same-rights"), init);
 }
 
 #[test]
