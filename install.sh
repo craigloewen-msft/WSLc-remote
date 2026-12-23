@@ -400,6 +400,8 @@ static nfsstat3 notify_created(nfs_fh3 dir, const char *obj,
 
     if (backend_lstat(obj, &buf) == -1)
         return NFS3ERR_NOENT;
+    /* Or the next request for it searches the whole directory. */
+    fh_cache_add(buf.st_dev, buf.st_ino, obj);
     *fh = fh_extend_type(dir, obj, buf.st_mode & S_IFMT);
     *attr = get_post_cached(req);
     return NFS3_OK;

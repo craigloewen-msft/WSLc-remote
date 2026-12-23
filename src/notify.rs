@@ -211,7 +211,9 @@ impl Notifier<'_> {
         }
         if wanted {
             let pids = self.store.notify_wanted_path(key);
-            let line = format!("{}\n", std::process::id());
+            let pid = std::process::id();
+            let started = i32::try_from(pid).ok().and_then(sys::started_at);
+            let line = format!("{pid} {}\n", started.unwrap_or_default());
             let noted = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -262,8 +264,11 @@ impl Notifier<'_> {
         let wanted = fs::read_to_string(&path)
             .unwrap_or_default()
             .lines()
-            .filter_map(|l| l.parse().ok())
-            .any(|pid| sys::cmdline(pid).is_some_and(|a| a.iter().any(|a| a.contains("wslc"))));
+            .filter_map(|l| {
+                let (pid, started) = l.split_once(' ')?;
+                Some((pid.parse().ok()?, started.parse().ok()?))
+            })
+            .any(|(pid, started)| sys::started_at(pid) == Some(started));
         if !wanted {
             let _ = fs::remove_file(path);
         }

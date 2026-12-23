@@ -45,6 +45,20 @@ pub fn cmdline(pid: i32) -> Option<Vec<String>> {
     Some(args)
 }
 
+/// When a process started, in clock ticks since boot, or None if it is gone (or
+/// a zombie). With its pid that tells it from any other for good, also while it
+/// becomes another program: `cmdline` is empty for a moment then.
+pub fn started_at(pid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After "PID (NAME)", where NAME may hold anything: the state is field 3,
+    // the start time field 22.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
+}
+
 /// Pids of all processes, from /proc.
 pub fn all_pids() -> Vec<i32> {
     fs::read_dir("/proc")
@@ -147,6 +161,28 @@ mod tests {
         // Tests run in parallel, and another one (wslg::proxy's) can get this
         // port for its own listener as soon as it is free: wait that out.
         assert!(wait_until(Duration::from_secs(5), || !tcp_listening(port)));
+    }
+
+    #[test]
+    fn start_times() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read -r _; exec sleep 60"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let started = started_at(pid).unwrap();
+        assert!(started >= started_at(std::process::id() as i32).unwrap());
+        // Another program, but the same process, at every moment.
+        drop(child.stdin.take());
+        while !cmdline(pid).is_some_and(|a| a[0] == "sleep") {
+            assert_eq!(started_at(pid), Some(started));
+        }
+        assert_eq!(started_at(pid), Some(started));
+        // Dead, but not waited for yet.
+        child.kill().unwrap();
+        assert!(wait_until(Duration::from_secs(5), || started_at(pid).is_none()));
+        child.wait().unwrap();
     }
 
     #[test]
