@@ -3,7 +3,8 @@
 //! share bookkeeping can be checked without Windows.
 
 use std::fs;
-use std::net::TcpListener;
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -15,20 +16,16 @@ const STUB_WSLC: &str = r#"#!/usr/bin/env bash
 # $STUB_DIR/mounted (the NFS mount, as a /proc/mounts line) and mounted_ino
 # (the inode of the directory it reaches), volumes (one name per line), users
 # (output of `docker ps` for any volume filter), inspect (what the runtime VM
-# says of the containers `start` names), notified (what a share's change
-# watcher replays in the runtime VM), unused (no running container uses it); $STUB_UMOUNT_FAIL makes unmounting fail.
-# A change watcher runs on its own, so its calls go to watcher_calls instead,
-# and the interop socket it uses to watcher_interop.
-case "$*" in *"read -r -d"*) log=watcher_calls ;; *) log=calls ;; esac
-(IFS='|'; printf '%s\n' "$*") >>"$STUB_DIR/$log"
+# says of the containers `start` names); $STUB_UMOUNT_FAIL makes unmounting
+# fail.
+(IFS='|'; args="$*"; printf '%s\n' "${args//$'\n'/ }") >>"$STUB_DIR/calls"
 printf '%s\n' "${WSLENV-}" >"$STUB_DIR/wslenv"
 cd "$STUB_DIR" || exit 1
 case "$*" in
-  *"read -r -d"*) printf '%s' "${WSL_INTEROP-}" >watcher_interop; [ -e unused ] || cat >>notified ;;
   *"mount -i -t nfs"*)
     [[ "$*" =~ volumes/([^/]+)/_data.*,port=([0-9]+) ]]
     echo ":/d /var/lib/docker/volumes/${BASH_REMATCH[1]}/_data nfs rw,vers=3,port=${BASH_REMATCH[2]} 0 0" >mounted
-    re=' :([^ ]+) "\$T"$'; [[ "$*" =~ $re ]] && stat -c %i "${BASH_REMATCH[1]}" >mounted_ino ;;
+    re=' :([^ ]+) "\$T"; }'; [[ "$*" =~ $re ]] && stat -c %i "${BASH_REMATCH[1]}" >mounted_ino ;;
   *umount*) [ -z "$STUB_UMOUNT_FAIL" ] && rm -f mounted mounted_ino ;;
   *"stat --cached=never -c %i"*)
     re=',port=([0-9]+)\[.* = ([0-9]+) \]'
@@ -51,12 +48,6 @@ const STUB_WSLPATH: &str = r#"#!/usr/bin/env bash
 [ "$1" = -w ] || exit 1
 case "$2" in /mnt/c/*) p="C:${2#/mnt/c}" ;; *) p="//wsl.localhost/Test$2" ;; esac
 printf '%s\n' "${p//\//\\}"
-"#;
-
-/// `cmd.exe /d /c whoami.exe /groups`: an interop socket here is a file with
-/// the integrity level that programs started through it get.
-const STUB_CMD: &str = r#"#!/usr/bin/env bash
-echo "Mandatory Label\\Level Label S-1-16-$(cat "$WSL_INTEROP") "
 "#;
 
 // A native binary: wslc-remote checks /proc/PID/exe to tell whether a server
@@ -140,8 +131,7 @@ impl Env {
             .env("WSLC_REMOTE_STATE", self.root.join("state"))
             .env("WSLC_REMOTE_BASE_PORT", self.base_port.to_string())
             .env("STUB_DIR", &self.root)
-            .env("NO_COLOR", "1")
-            .env_remove("WSL_INTEROP");
+            .env("NO_COLOR", "1");
         c
     }
 
@@ -186,45 +176,17 @@ impl Env {
     fn clear_calls(&self) {
         let _ = fs::remove_file(self.root.join("calls"));
     }
-
-    /// The pid of the share's change watcher, if it runs.
-    fn watcher(&self, key: &str) -> Option<i32> {
-        let pid: i32 = fs::read_to_string(self.root.join(format!("state/{key}.notify.pid")))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        alive(pid).then_some(pid)
-    }
-
-    /// Wait up to 10 s for the runtime VM's replay to have received `record`.
-    fn notified(&self, record: &[u8]) -> bool {
-        for _ in 0..100 {
-            let got = fs::read(self.root.join("notified")).unwrap_or_default();
-            if got.windows(record.len()).any(|w| w == record) {
-                return true;
-            }
-            sleep(Duration::from_millis(100));
-        }
-        false
-    }
 }
 
 impl Drop for Env {
-    /// Stop every stub unfsd and change watcher this test started, found by
-    /// executable or command line rather than by state file, since a test may
-    /// remove or rewrite the state.
+    /// Stop every stub unfsd this test started, found by executable rather
+    /// than by state file, since a test may remove or rewrite the state.
     fn drop(&mut self) {
-        let root = self.root.to_string_lossy().into_owned();
         for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
             let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
                 continue;
             };
-            let ours = fs::read_link(e.path().join("exe"))
-                .is_ok_and(|exe| exe.starts_with(&self.root))
-                || fs::read(e.path().join("cmdline"))
-                    .is_ok_and(|c| String::from_utf8_lossy(&c).contains(&root));
-            if ours && pid != std::process::id() as i32 {
+            if fs::read_link(e.path().join("exe")).is_ok_and(|exe| exe.starts_with(&self.root)) {
                 unsafe { libc::kill(pid, libc::SIGTERM) };
             }
         }
@@ -767,132 +729,76 @@ fn restart_policy_with_shares_is_warned_about() {
     assert!(!warned(&["run", "-d", "--restart", "always", "img"]));
 }
 
+/// The next batch of changes that a share's watcher sends, NULs as spaces.
+fn changes(watcher: &mut TcpStream) -> String {
+    let mut got = Vec::new();
+    while !got.ends_with(b"\0\0") {
+        let mut byte = [0];
+        watcher.read_exact(&mut byte).expect("more changes");
+        got.push(byte[0]);
+    }
+    String::from_utf8(got).unwrap().replace('\0', " ")
+}
+
 #[test]
-fn changes_in_the_distro_are_replayed_for_containers() {
+fn changes_are_sent_to_the_runtime_vm() {
     let Some(env) = Env::new("notify") else {
         return;
     };
     let proj = env.proj();
-    let key = key_for(&proj);
-    fs::create_dir(env.root.join("proj/src")).unwrap();
-    fs::write(env.root.join("proj/src/gone.js"), "x").unwrap();
-    let o = env.run(&[
-        "run",
-        "-d",
-        "--name",
-        "web",
-        "-v",
-        &format!("{proj}:/w"),
-        "img",
-    ]);
-    assert!(o.status.success(), "{}", stderr(&o));
-    let pid = env.watcher(&key).expect("a watcher for the share");
-
-    // A new file and a deletion are replayed as what they are, in the runtime
-    // VM's backing store of the volume, by the group unfsd knows.
-    fs::write(env.root.join("proj/src/a.js"), "a").unwrap();
-    assert!(env.notified(b"+\0src/a.js\0~\0src/a.js\0"));
-    fs::remove_file(env.root.join("proj/src/gone.js")).unwrap();
-    assert!(env.notified(b"-\0src/gone.js\0"));
-    let calls = fs::read_to_string(env.root.join("watcher_calls")).unwrap();
-    assert!(calls.contains("|setpriv|--groups|1465076803|bash|-c|"));
-    assert!(calls.contains(&format!("|bash|{key}|/var/lib/docker/volumes/{key}/_data|")));
-
-    // `wsl --shutdown` stops it with the distro; exec starts it again.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
-    sleep(Duration::from_millis(300));
-    assert!(env.run(&["exec", "web", "ls"]).status.success());
-    assert!(env.watcher(&key).is_some_and(|p| p != pid));
-
-    // Once the runtime VM's side ends, as no running container uses the
-    // share, so does the watcher, and exec leaves it at that for a while.
-    fs::write(env.root.join("unused"), "").unwrap();
-    assert!(env.run(&["volume", "rm", &key]).status.success());
-    assert!(env.watcher(&key).is_none());
-    assert!(env
-        .run(&["run", "-v", &format!("{proj}:/w"), "img"])
-        .status
-        .success());
-    let pid_file = env.root.join(format!("state/{key}.notify.pid"));
-    for _ in 0..80 {
-        if !pid_file.exists() {
-            break;
-        }
-        sleep(Duration::from_millis(100));
-    }
-    assert!(!pid_file.exists());
-    assert!(env.run(&["exec", "web", "ls"]).status.success());
-    assert!(!pid_file.exists());
-}
-
-#[test]
-fn watchers_outlive_the_terminal() {
-    let Some(env) = Env::new("terminal") else {
-        return;
-    };
-    write_exe(&env.root.join("bin/cmd.exe"), STUB_CMD);
-    let (own, init) = (env.root.join("7_interop"), env.root.join("1_interop"));
-    fs::write(&own, "8192").unwrap();
-    // The socket that the watcher of a new share starts wslc.exe through.
-    let used_by = |dir: &str| {
-        let proj = env.root.join(dir);
-        fs::create_dir(&proj).unwrap();
-        let used = env.root.join("watcher_interop");
-        let _ = fs::remove_file(&used);
-        let o = env
-            .cmd(&["run", "-v", &format!("{}:/w", proj.display()), "img"])
-            .env("WSL_INTEROP", &own)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", stderr(&o));
-        for _ in 0..100 {
-            match fs::read_to_string(&used) {
-                Ok(s) if !s.is_empty() => return PathBuf::from(s),
-                _ => sleep(Duration::from_millis(100)),
+    let run = ["run", "-d", "-v", &format!("{proj}:/w"), "img"];
+    let connect = || {
+        for _ in 0..50 {
+            if let Ok(c) = TcpStream::connect(("127.0.0.1", env.base_port + 128)) {
+                c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                // It follows the directory from about now on.
+                sleep(Duration::from_millis(300));
+                return Some(c);
             }
+            sleep(Duration::from_millis(100));
         }
-        panic!("no watcher for {dir}");
+        None
     };
-    assert_eq!(used_by("no-init"), own);
-    // Init's lasts, but wslc has another session for an administrator's.
-    fs::write(&init, "12288").unwrap();
-    assert_eq!(used_by("other-rights"), own);
-    fs::write(&init, "8192").unwrap();
-    assert_eq!(used_by("same-rights"), init);
+    let replays = || {
+        let calls = env.calls();
+        calls.iter().filter(|c| c.contains("setsid -f")).count()
+    };
+
+    // Whatever mounts the share, or finds it mounted, starts the replay.
+    assert!(env.run(&run).status.success());
+    assert_eq!(replays(), 1);
+    assert!(env.run(&run).status.success());
+    assert_eq!(replays(), 2);
+
+    // Any number of them can connect.
+    let (mut one, mut two) = (connect().unwrap(), connect().unwrap());
+    fs::write(format!("{proj}/a.js"), "a").unwrap();
+    for c in [&mut one, &mut two] {
+        assert_eq!(changes(c), "+a.js ~a.js  ");
+    }
+
+    // The watcher ends with its server, and comes back with it.
+    unsafe { libc::kill(env.pid(&key_for(&proj)), libc::SIGTERM) };
+    assert_eq!(one.read(&mut [0]).unwrap(), 0);
+    assert!(env.run(&["exec", "web", "ls"]).status.success());
+    let mut again = connect().expect("a new watcher");
+    fs::remove_file(format!("{proj}/a.js")).unwrap();
+    assert_eq!(changes(&mut again), "-a.js  ");
 }
 
 #[test]
-fn read_only_shares_are_watched_unless_turned_off() {
-    let Some(env) = Env::new("rowatch") else {
+fn change_notifications_can_be_turned_off() {
+    let Some(env) = Env::new("nonotify") else {
         return;
     };
-    let proj = env.proj();
-    let ro_key = {
-        let out = Command::new("bash")
-            .args([
-                "-c",
-                "printf 'wslcr_%s' \"$(printf '%s\\037ro' \"$1\" | sha1sum | cut -c1-12)\"",
-                "_",
-                &proj,
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    };
-    // Replaying a change changes nothing, so a read-only share gets it too.
-    assert!(env
-        .run(&["run", "-v", &format!("{proj}:/r:ro"), "img"])
-        .status
-        .success());
-    assert!(env.state(&ro_key).is_some() && env.watcher(&ro_key).is_some());
-
     let o = env
-        .cmd(&["run", "-v", &format!("{proj}:/w"), "img"])
+        .cmd(&["run", "-v", &format!("{}:/w", env.proj()), "img"])
         .env("WSLC_REMOTE_NOTIFY", "0")
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
-    assert!(env.watcher(&key_for(&proj)).is_none());
+    assert!(!env.calls().iter().any(|c| c.contains("setsid -f")));
+    assert!(TcpStream::connect(("127.0.0.1", env.base_port + 128)).is_err());
 }
 
 #[test]

@@ -155,30 +155,20 @@ localhost forwarding instead of virtiofs. Shares are reused across runs, brought
 
 ## File change notifications
 
-A file watcher in a container (Vite, webpack, nodemon, `tsc --watch`, ...) uses inotify, and the
-runtime VM's inotify only reports what the VM itself changes. Edits made in your distro (your
-editor, `git checkout`) arrive over NFS, which carries no change notifications, so without help
-the watcher never hears about them and a dev server keeps serving the old code. wslc's own
-virtiofs share has the same limit. With docker in your distro, containers and files shared one
-kernel, so this worked without polling.
+A file watcher in a container (Vite, webpack, nodemon, `tsc --watch`, ...) uses inotify, which only
+reports what its own kernel changes. Edits made in your distro reach the runtime VM over NFS, which
+has no notifications, so without help a dev server never notices them.
 
-So each share gets a watcher in your distro: a background `wslc _notify` process that follows the
-directory with inotify (skipping `.git` and `node_modules`) and repeats each change in the runtime
-VM, through the share's NFS mount. It creates what was created, removes what was deleted and sets
-the mtime of what was edited, so the VM reports each to the containers' watchers as what it is
-(`IN_CREATE`, `IN_DELETE`, `IN_MODIFY`; a rename is a deletion and a creation). None of that reaches
-your files. The change is made already, and wslc-remote's patched UNFS3 knows these requests by a
-group they carry: it answers them as if it had done what was asked, and touches nothing. Contents,
-mode, mtime and ctime stay as they are. Changes a container makes are reported there as usual, and
-an edit isn't reported twice.
+Each share's NFS server therefore has a watcher next to it (`wslc _notify`), which follows the
+directory with inotify, except in `.git` and `node_modules`. A small script next to the mount in the
+runtime VM connects to it and repeats what it hears through the mount: it creates what was created,
+removes what was deleted, touches what was edited. That makes the VM's own inotify report it. Your
+files aren't touched: the patched UNFS3 knows these requests by a group they carry, and only answers
+that they succeeded.
 
-The watcher runs while a running container uses the share, started by `run`, `start` and `restart`
-(and by `exec`, after `wsl --shutdown`), and ends about 20 seconds after the last one stops, so it
-doesn't keep the runtime VM up. Closing the terminal doesn't end it, unless WSL was started as
-administrator and that terminal wasn't, or the other way round. Its log is
-`$WSLC_REMOTE_STATE/<volume>.notify.log`. It needs the UNFS3 this version builds: with an older one
-it does nothing (`wslc _check` tells), and `install.sh` builds it again. Set `WSLC_REMOTE_NOTIFY=0`
-to turn it off, for example if your watchers poll.
+Both end with the share, and neither keeps the runtime VM from stopping when idle. The watcher
+listens 128 ports above its server, and its log is `$WSLC_REMOTE_STATE/<volume>.notify.log`. Set
+`WSLC_REMOTE_NOTIFY=0` to turn this off, for example if your watchers poll.
 
 ## GUI apps (WSLg)
 
@@ -252,7 +242,7 @@ apps on localhost.
 | `WSLC_REMOTE_BASE_PORT` | `12049` | first port in the range used for NFS servers |
 | `WSLC_REMOTE_STATE` | `~/.local/state/wslc-remote` | share state, logs, exports |
 | `WSLC_REMOTE_WSLG_PORT` | `12300` | first of the 3 ports used by `--wslg` (X11, PulseAudio, Wayland); give each distro its own |
-| `WSLC_REMOTE_NOTIFY` | `1` | `0` turns off the [change watchers](#file-change-notifications) of new and restarted shares |
+| `WSLC_REMOTE_NOTIFY` | `1` | `0` turns off [change notifications](#file-change-notifications) |
 
 The installer also takes `--dir DIR`, `--ref TAG` (a release tag; default `latest`) and
 `--skip-deps`.
@@ -292,7 +282,7 @@ The CLI tests in `tests/cli.rs` run the real binary against a stub `wslc.exe` an
 | `compat.rs` | docker's meaning for host files, missing sources, `-e NAME`, `--env-file` and `--cidfile` |
 | `share.rs` | serves a directory and mounts it on a guest volume; reuse, teardown, reconciliation |
 | `nfs.rs`, `state.rs` | unfsd command line, volume names, ports; per-share state files |
-| `notify.rs` | a share's change watcher: inotify here, repeated in the runtime VM without touching the files |
+| `notify.rs` | change notifications: a share's watcher here, and the script that repeats them in the runtime VM |
 | `wslg/` | `--wslg`: distro-side bridges, the in-VM relay and its `FROM scratch` image |
 | `cmd/` | `run`, `start`/`restart`/`exec` (`lifecycle`), `volume`, `_check`, `_serve`/`_unserve`/`_served` |
 | `wslc.rs`, `sys.rs`, `paths.rs`, `ui.rs`, `config.rs` | helpers for wslc.exe, processes, paths, output, env |

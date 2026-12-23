@@ -13,7 +13,7 @@ use crate::config::{Config, LOOPBACK};
 use crate::nfs::{
     alloc_port, mount_opts, mount_test, reach_snippet, server_current, start_unfsd, vol_name_for,
 };
-use crate::notify::Notifier;
+use crate::notify;
 use crate::paths::{logical_abs, sh_quote};
 use crate::state::{Share, Store};
 use crate::sys::{self, Lock};
@@ -36,8 +36,7 @@ pub struct Served {
     pub ro: bool,
 }
 
-/// A volume's backing store in the runtime VM.
-pub fn volume_data(vol: &str) -> String {
+fn volume_data(vol: &str) -> String {
     format!("/var/lib/docker/volumes/{vol}/_data")
 }
 
@@ -47,14 +46,6 @@ impl<'a> Shares<'a> {
             cfg,
             wslc,
             store: Store::new(cfg.state_dir.clone()),
-        }
-    }
-
-    /// The shares' change watchers (see `notify`).
-    pub fn notifier(&self) -> Notifier<'_> {
-        Notifier {
-            store: &self.store,
-            enabled: self.cfg.notify,
         }
     }
 
@@ -95,6 +86,9 @@ impl<'a> Shares<'a> {
 
         if let Some((pid, port)) = self.healthy(&key, &prev) {
             if server_current(self.cfg, pid) {
+                if !sys::tcp_listening(notify::watcher_port(port)) {
+                    self.watch(&key, &dir, port, pid);
+                }
                 return Ok(Served {
                     dir,
                     key,
@@ -154,6 +148,7 @@ impl<'a> Shares<'a> {
             ..prev
         };
         self.store.save(&key, &share)?;
+        self.watch(&key, &dir, port, pid);
         Ok(Served {
             dir,
             key,
@@ -161,6 +156,26 @@ impl<'a> Shares<'a> {
             pid,
             ro,
         })
+    }
+
+    /// Have changes in `dir` sent to the runtime VM (see `notify`). Without
+    /// that the share still works, so a failure is a warning.
+    fn watch(&self, key: &str, dir: &str, port: u16, server: i32) {
+        if self.cfg.notify {
+            let log = self.store.notify_log_path(key);
+            if let Err(e) = notify::start(dir, port, server, &log) {
+                warn!("cannot watch {dir} for changes: {e}");
+            }
+        }
+    }
+
+    /// Shell code for the runtime VM that has them repeated on the mount `$T`.
+    fn replay(&self, port: u16) -> String {
+        if self.cfg.notify {
+            notify::replay_snippet(port)
+        } else {
+            "true".to_string()
+        }
     }
 
     /// Start unfsd serving `dir` on LOOPBACK:`port` and wait until it listens.
@@ -224,7 +239,6 @@ impl<'a> Shares<'a> {
                 s.dir,
                 s.port
             );
-            self.notifier().ensure(&vol, &s.dir, true);
             return Ok((s, false));
         }
 
@@ -240,12 +254,13 @@ impl<'a> Shares<'a> {
         }
         self.wslc.create_guest_volume(&vol);
         let script = format!(
-            "T={data}; if {current}; then exit 0; fi; if grep -q \" $T nfs \" /proc/mounts; then umount -f \"$T\" 2>/dev/null || umount -l \"$T\"; fi; mkdir -p \"$T\"; {reach}; mount -i -t nfs -o {opts} {src} \"$T\"",
+            "T={data}; {{ {current}; }} || {{ if grep -q \" $T nfs \" /proc/mounts; then umount -f \"$T\" 2>/dev/null || umount -l \"$T\"; fi; mkdir -p \"$T\"; {reach}; mount -i -t nfs -o {opts} {src} \"$T\"; }} && {replay}",
             data = volume_data(&vol),
             current = mount_test(s.port, ino),
             reach = reach_snippet(s.port),
             opts = mount_opts(s.port),
             src = sh_quote(&format!(":{}", s.dir)),
+            replay = self.replay(s.port),
         );
         if !self.wslc.sh_visible(&script) {
             // An existing share is kept for its containers: the next run or
@@ -285,17 +300,18 @@ impl<'a> Shares<'a> {
         };
         self.store.save(&vol, &share)?;
         log!("share ready: {} -> volume '{vol}'", s.dir);
-        self.notifier().ensure(&vol, &s.dir, true);
         Ok((s, true))
     }
 
     /// The NFS mount on a share volume's backing store is from the server on
-    /// `port` and reaches the directory with inode `ino` (see `mount_test`).
+    /// `port` and reaches the directory with inode `ino` (see `mount_test`). If
+    /// so, changes are repeated on it from now on.
     fn mount_current(&self, vol: &str, port: u16, ino: u64) -> bool {
         self.wslc.sh_quiet(&format!(
-            "T={}; {}",
+            "T={}; {} && {}",
             volume_data(vol),
-            mount_test(port, ino)
+            mount_test(port, ino),
+            self.replay(port)
         ))
     }
 
@@ -318,10 +334,8 @@ impl<'a> Shares<'a> {
     /// is gone (`wsl --shutdown` stops them), each on its recorded port, which
     /// the runtime VM's mounts still use and reconnect to. The mounts aren't
     /// touched, so the runtime VM isn't asked anything. Problems are warnings:
-    /// the command that follows runs anyway. The shares' change watchers,
-    /// which stop with this distro too, are started again as well.
+    /// the command that follows runs anyway.
     pub fn revive_servers(&self) {
-        self.revive_watchers();
         let dead: Vec<(String, Share)> = self
             .store
             .keys()
@@ -352,19 +366,6 @@ impl<'a> Shares<'a> {
         }
     }
 
-    /// Start the change watcher of each share mounted on a volume whose watcher
-    /// isn't running; it ends at once if no running container uses the share.
-    fn revive_watchers(&self) {
-        let notifier = self.notifier();
-        for key in self.store.keys() {
-            if let Some(s) = self.store.load(&key) {
-                if !s.volume.is_empty() && Path::new(&s.dir).is_dir() {
-                    notifier.ensure(&key, &s.dir, false);
-                }
-            }
-        }
-    }
-
     /// Unmount the NFS mount on a share volume's backing store, if any. True
     /// only if it is verifiably gone.
     ///
@@ -388,7 +389,6 @@ impl<'a> Shares<'a> {
     /// (and recorded) so it can be removed later with `wslc volume rm`.
     fn abort_share(&self, vol: &str, pid: Option<i32>) {
         warn!("cleaning up partial share '{vol}'");
-        self.notifier().stop(vol);
         let unmounted = self.unmount_volume(vol);
         if let Some(pid) = pid {
             sys::terminate(pid);
@@ -408,9 +408,8 @@ impl<'a> Shares<'a> {
         }
     }
 
-    /// Stop a share's unfsd (and its change watcher) and forget the share.
+    /// Stop a share's unfsd and forget the share.
     pub fn stop_server(&self, key: &str) {
-        self.notifier().stop(key);
         let Some(s) = self.store.load(key) else {
             return;
         };
@@ -452,7 +451,6 @@ impl<'a> Shares<'a> {
             warn!("could not remove volume '{vol}' (a container may still use it)");
         }
         if s.served {
-            self.notifier().stop(vol);
             log!(
                 "keeping NFS server (pid {}): {} is still served for '_serve'",
                 s.pid.map(|p| p.to_string()).unwrap_or_default(),
@@ -491,11 +489,8 @@ impl<'a> Shares<'a> {
             else {
                 bail!("cannot list the containers using share volume '{key}'");
             };
-            if users.trim().is_empty() {
-                self.notifier().stop(&key);
-                if !self.unmount_volume(&key) {
-                    bail!("cannot unmount share volume '{key}'");
-                }
+            if users.trim().is_empty() && !self.unmount_volume(&key) {
+                bail!("cannot unmount share volume '{key}'");
             }
         }
         Ok(())
@@ -517,7 +512,6 @@ impl<'a> Shares<'a> {
                 continue;
             }
             if s.served {
-                self.notifier().stop(&key);
                 self.store.save(
                     &key,
                     &Share {

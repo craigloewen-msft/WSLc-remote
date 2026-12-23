@@ -15,8 +15,6 @@
 //!   exec (also     after `wsl --shutdown`), then the real `wslc` is exec'd
 //!   under `container`)
 //!   volume         `remove` tears down shares; `prune` unmounts them first
-//!   _notify        a share's change watcher (see `notify`), started by the
-//!                  commands above
 //!   _verbs         wslc-remote's own commands (`_check`, `_serve`, ...)
 //!   anything else  forwarded unchanged to wslc.exe
 
@@ -64,12 +62,13 @@ fn run(args: Vec<OsString>) -> Result<i32> {
     };
     let rest = &args[1..];
 
-    // Internal modes of the WSLg bridges and relay (the relay runs inside a
-    // container, without a wslc.exe or a config).
+    // Internal modes of the change watchers, and of the WSLg bridges and relay
+    // (the relay runs inside a container, without a wslc.exe or a config).
     match verb {
         wslg::BRIDGE_MODE => return wslg::bridge_main(&strings(rest)?),
         wslg::RELAY_MODE => return wslg::relay_main(&strings(rest)?),
         wslg::PROBE_MODE => return wslg::probe_main(),
+        notify::NOTIFY_MODE => return notify::main(&strings(rest)?),
         _ => {}
     }
 
@@ -93,7 +92,6 @@ fn run(args: Vec<OsString>) -> Result<i32> {
         "_unserve" => cmd::serve::unserve(&cfg, &wslc, &strings(rest)?),
         "_served" => cmd::serve::served(&cfg, &wslc, &strings(rest)?),
         "_wslg" => wslg::command(&cfg, &wslc, &strings(rest)?),
-        notify::NOTIFY_MODE => notify::main(&cfg, &wslc, &strings(rest)?),
         "_version" => {
             println!("wslc-remote {}", env!("CARGO_PKG_VERSION"));
             Ok(0)

@@ -18,10 +18,8 @@ Commands are handled as follows:
                      GUI apps and play audio through WSLg (see below). Host
                      files, missing -v sources, -e NAME, --env-file and
                      --cidfile get their docker meaning. Only options before
-                     the image are rewritten. Changes made in this distro to a
-                     share are passed on to the containers' file
-                     watchers (Vite, webpack, ...), which inotify in the
-                     runtime VM would otherwise never see.
+                     the image are rewritten. File watchers in the container
+                     (Vite, webpack, ...) hear of changes made in this distro.
   start, restart,    Drop-in for 'wslc [container] start'/'restart'/'exec': the
   exec               NFS shares the container uses are brought back first (their
                      servers, which 'wsl --shutdown' stops, and their mounts in
@@ -74,7 +72,7 @@ Env: WSLC_REMOTE_BASE_PORT (default {base}), WSLC_REMOTE_STATE (default {state})
      WSLC_REMOTE_UNFSD (patched unfsd path), WSLC (path to the real wslc.exe),
      WSLC_REMOTE_WSLG_PORT (default 12300; --wslg uses it and the next two ports;
                             give each distro its own),
-     WSLC_REMOTE_NOTIFY (0 turns off passing changes on to file watchers)
+     WSLC_REMOTE_NOTIFY (0: don't tell file watchers of changes made here)
 
 Examples:
   wslc _check                    # verify dependencies are installed

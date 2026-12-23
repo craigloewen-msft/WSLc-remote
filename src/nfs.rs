@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{Child, Command};
 
 use crate::config::{Config, LOOPBACK, PORT_RANGE};
+use crate::notify::watcher_port;
 use crate::state::Store;
 use crate::sys;
 use crate::ui::{Context, Result};
@@ -127,13 +128,16 @@ pub fn server_current(cfg: &Config, pid: i32) -> bool {
     fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == want)
 }
 
-/// A free port: not reserved by one of our shares, and not in use.
+/// A free port: not reserved by one of our shares, and not in use (nor is its
+/// watcher's).
 pub fn alloc_port(cfg: &Config, store: &Store) -> Result<u16> {
     let base = cfg.base_port()?;
     let used = store.used_ports();
     let last = base + (PORT_RANGE - 1);
     (base..=last)
-        .find(|p| !used.contains(p) && !sys::port_is_up(*p))
+        .find(|&p| {
+            !used.contains(&p) && !sys::tcp_listening(watcher_port(p)) && !sys::port_is_up(p)
+        })
         .ok_or_else(|| crate::ui::Error(format!("no free port in range {base}-{last}")))
 }
 
