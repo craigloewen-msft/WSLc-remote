@@ -1,6 +1,7 @@
 //! The userspace NFS server (UNFS3's `unfsd`, patched) and how the runtime VM
 //! mounts it.
 
+use std::fmt::Display;
 use std::fs;
 use std::path::Path;
 use std::process::{Child, Command};
@@ -16,9 +17,9 @@ use crate::ui::{Context, Result};
 /// fails I/O after its retries, which let a parallel build truncate files in
 /// the distro; `hard` waits for the server (a stuck process can still be
 /// killed, and `umount -f` still aborts it).
-pub fn mount_opts(port: u16) -> String {
+pub fn mount_opts(addr: &str, port: impl Display) -> String {
     format!(
-        "vers=3,addr={LOOPBACK},port={port},mountport={port},mountvers=3,mountproto=tcp,proto=tcp,nolock,hard,timeo=600,retrans=3"
+        "vers=3,addr={addr},port={port},mountport={port},mountvers=3,mountproto=tcp,proto=tcp,nolock,hard,timeo=600,retrans=3"
     )
 }
 
@@ -129,11 +130,16 @@ pub fn server_current(cfg: &Config, pid: i32) -> bool {
 
 /// A free port: not reserved by one of our shares, and not in use.
 pub fn alloc_port(cfg: &Config, store: &Store) -> Result<u16> {
+    unused_port(cfg, store, |p| !sys::port_is_up(p))
+}
+
+/// The first port of ours that no share has, and that is `free`.
+pub fn unused_port(cfg: &Config, store: &Store, free: impl Fn(u16) -> bool) -> Result<u16> {
     let base = cfg.base_port()?;
     let used = store.used_ports();
     let last = base + (PORT_RANGE - 1);
     (base..=last)
-        .find(|p| !used.contains(p) && !sys::port_is_up(*p))
+        .find(|p| !used.contains(p) && free(*p))
         .ok_or_else(|| crate::ui::Error(format!("no free port in range {base}-{last}")))
 }
 

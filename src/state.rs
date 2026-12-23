@@ -9,6 +9,8 @@
 //! DIR PORT PID RO  the served directory and its unfsd
 //! VOLUME           the wslc guest volume NFS-mounted from it (`run`/`create`), or empty
 //! SERVED           1 if it was also requested with `_serve`
+//! DRIVE            1 if DIR is on a Windows drive and served in the runtime VM
+//!                  (see `drive`): PORT is one there, and there is no PID
 //! ```
 //! A server is stopped only once neither owner (VOLUME, SERVED) still needs it.
 
@@ -26,6 +28,7 @@ pub struct Share {
     pub pid: Option<i32>,
     pub ro: bool,
     pub served: bool,
+    pub drive: bool,
 }
 
 impl Share {
@@ -38,6 +41,7 @@ impl Share {
             ("PID", num(self.pid.map(|p| p.to_string()))),
             ("RO", if self.ro { "ro" } else { "" }.to_string()),
             ("SERVED", if self.served { "1" } else { "" }.to_string()),
+            ("DRIVE", if self.drive { "1" } else { "" }.to_string()),
         ]
         .iter()
         .map(|(k, v)| format!("{k}={}\n", sh_quote(v)))
@@ -54,6 +58,7 @@ impl Share {
                 "PID" => s.pid = v.parse().ok(),
                 "RO" => s.ro = v == "ro",
                 "SERVED" => s.served = v == "1",
+                "DRIVE" => s.drive = v == "1",
                 _ => {}
             }
         }
@@ -371,6 +376,7 @@ mod tests {
                 pid: None,
                 ro: false,
                 served: true,
+                drive: true,
             };
             assert_eq!(Share::from_env(&s.to_env()), s, "{dir:?}");
         }

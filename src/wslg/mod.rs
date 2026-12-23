@@ -27,7 +27,7 @@ use std::process::Command;
 use std::time::Duration;
 
 pub use bridge::{bridge_main, BRIDGE_MODE};
-pub use relay::{probe_main, relay_main, PROBE_MODE, RELAY_MODE};
+pub use relay::{probe_main, relay_main, self_image, PROBE_MODE, RELAY_MODE};
 
 use crate::config::{Config, LOOPBACK};
 use crate::paths::which;

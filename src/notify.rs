@@ -26,11 +26,16 @@
 //! nothing asks the VM anything, as that would start it. `run`, `start` and
 //! `restart` start the watcher before the container, and are waited for: they
 //! may have an image to pull first (`Notifier::ensure`).
+//!
+//! No inotify here hears of a change made from Windows to a directory on a
+//! Windows drive, not even this distro's. So for a share of one (see `drive`),
+//! Windows PowerShell's FileSystemWatcher tells what changed (WATCH), and the
+//! share is taken down when its watcher ends. The rest is the same.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, OsStr};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -39,8 +44,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::compat;
 use crate::config::Config;
-use crate::share::volume_data;
+use crate::share::{volume_data, Shares};
 use crate::state::Store;
 use crate::sys::{self, Lock};
 use crate::ui::{Context, Result};
@@ -76,6 +82,44 @@ const NOTIFY_DIR_GROUP: &str = "1465076804";
 
 /// Names the socket through which Windows programs are started.
 const INTEROP: &str = "WSL_INTEROP";
+
+/// Windows PowerShell, after `$dir = '...'`: a line `OP PATH` for each change
+/// in $dir, with REPLAY's OPs and PATH relative to it, and an empty line when
+/// changes were lost. (What was deleted may have been a directory: it doesn't
+/// say.) `!` is its last, when it can't watch $dir any more. It ends when its
+/// stdin does: interop passes no signal on to a Windows program.
+const WATCH: &str = r#"$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+$w = New-Object IO.FileSystemWatcher $dir
+$w.IncludeSubdirectories = $true
+$w.InternalBufferSize = 65536
+$w.NotifyFilter = [IO.NotifyFilters]'FileName, DirectoryName, LastWrite, Size'
+'Changed', 'Created', 'Deleted', 'Renamed', 'Error' | ForEach-Object { Register-ObjectEvent $w $_ -SourceIdentifier $_ | Out-Null }
+$w.EnableRaisingEvents = $true
+$end = [Console]::OpenStandardInput().ReadAsync((New-Object byte[] 1), 0, 1)
+while (-not $end.IsCompleted) {
+  $e = Wait-Event -Timeout 1
+  if (-not $e) { continue }
+  $a = $e.SourceEventArgs
+  $isDir = $a.FullPath -and [IO.Directory]::Exists($a.FullPath)
+  $lines = switch ($e.SourceIdentifier) {
+    'Changed' { if (-not $isDir) { "~ $($a.Name)" } }
+    'Created' { if ($isDir) { "+/ $($a.Name)" } else { "+ $($a.Name)" } }
+    'Deleted' { "- $($a.Name)" }
+    'Renamed' { "- $($a.OldName)"; if ($isDir) { "+/ $($a.Name)" } else { "> $($a.Name)" } }
+    'Error' { '' }
+  }
+  if ($e.SourceIdentifier -eq 'Error') {
+    try { $w.EnableRaisingEvents = $false; $w.EnableRaisingEvents = $true } catch { $lines = '!' }
+  }
+  try { foreach ($l in $lines) { [Console]::Out.WriteLine($l) }; [Console]::Out.Flush() } catch { exit 1 }
+  if ($lines -eq '!') { exit 1 }
+  Remove-Event -EventIdentifier $e.EventIdentifier
+}"#;
+
+/// The least time between two starts of WATCH: one that keeps failing is
+/// given up.
+const RESTART: Duration = Duration::from_secs(10);
 
 /// How often a watcher looks whether the commands it waits for still run.
 const WAIT: Duration = Duration::from_secs(1);
@@ -543,6 +587,102 @@ fn outlive_terminal() {
     }
 }
 
+/// Tell of the changes in `dir`, whose Windows path is `win`, as WATCH sees
+/// them. Returns when it can't any more.
+fn watch_windows(dir: &str, win: &str, events: &mpsc::Sender<Event>) {
+    let script = format!("$dir = '{}'\n{WATCH}", win.replace('\'', "''"));
+    let tell = |path: PathBuf, change: Change| {
+        events.send(Event::Changed(Changes::from([(path, change)])))
+    };
+    loop {
+        let started = Instant::now();
+        let watch = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+            .arg(encoded_command(&script))
+            // Kept open, and never written to: see WATCH.
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn();
+        let mut watch = match watch {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("cannot start powershell.exe to watch {win}: {e}");
+                return;
+            }
+        };
+        let out = watch.stdout.take().map(BufReader::new);
+        for line in out.into_iter().flat_map(|o| o.lines()) {
+            let Ok(line) = line else { break };
+            if line.trim_end() == "!" {
+                break;
+            }
+            if let Some((path, change)) = windows_change(&line) {
+                if tell(path, change).is_err() {
+                    return;
+                }
+            }
+        }
+        // Its interop side only ends once its stdin does.
+        drop(watch.stdin.take());
+        let _ = watch.wait();
+        if !Path::new(dir).is_dir() {
+            eprintln!("{dir} is gone");
+            return;
+        }
+        if started.elapsed() < RESTART {
+            eprintln!("cannot watch {win}");
+            return;
+        }
+        // The directory was deleted and created again, say.
+        eprintln!("watching {win} again");
+        if tell(PathBuf::new(), Change::default()).is_err() {
+            return;
+        }
+    }
+}
+
+/// A line of WATCH's as a change. None for one in SKIP_DIRS.
+fn windows_change(line: &str) -> Option<(PathBuf, Change)> {
+    let line = line.trim_end_matches('\r');
+    let (op, path) = line.split_once(' ').unwrap_or(("", ""));
+    let path = path.replace('\\', "/");
+    let mut dirs = path.split('/').rev().skip(1);
+    if dirs.any(|d| SKIP_DIRS.contains(&d)) {
+        return None;
+    }
+    let created = matches!(op, "+" | "+/" | ">");
+    let change = Change {
+        new: created,
+        created,
+        edited: op == "~",
+        dir: op == "+/",
+        gone: op == "-",
+    };
+    Some((PathBuf::from(path), change))
+}
+
+/// `powershell.exe -EncodedCommand` takes the script as base64 of UTF-16LE,
+/// which no quoting on the way to Windows can break.
+fn encoded_command(script: &str) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                B64[((n >> (18 - 6 * i)) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
 /// `wslc _notify KEY DIR`: replay the changes made in DIR on the share volume
 /// KEY while a running container uses it, until DIR goes away, or the watcher
 /// is stopped.
@@ -550,24 +690,29 @@ pub fn main(cfg: &Config, wslc: &Wslc, args: &[String]) -> Result<i32> {
     let [key, dir] = args else {
         bail!("usage: wslc {NOTIFY_MODE} KEY DIR")
     };
-    let store = Store::new(cfg.state_dir.clone());
-    let notifier = Notifier {
-        store: &store,
-        enabled: true,
-    };
+    let shares = Shares::new(cfg, wslc);
+    let (store, notifier) = (&shares.store, shares.notifier());
+    let drive = store.load(key).is_some_and(|s| s.drive);
     let (tx, events) = mpsc::channel();
-    let mut tree = Tree::new(Path::new(dir)).context(format!("cannot watch {dir}"))?;
-    outlive_terminal();
-    let tree_tx = tx.clone();
-    thread::spawn(move || loop {
-        let mut changed = Changes::new();
-        let there = tree.read(None, &mut changed);
-        let sent = tree_tx.send(Event::Changed(changed));
-        if !there || sent.is_err() {
-            let _ = tree_tx.send(Event::Gone);
-            return;
-        }
-    });
+    let changes = tx.clone();
+    if drive {
+        let (dir, win) = (dir.clone(), compat::win_path(dir)?);
+        outlive_terminal();
+        // If that can't go on, the share is still to be taken down later.
+        thread::spawn(move || watch_windows(&dir, &win, &changes));
+    } else {
+        let mut tree = Tree::new(Path::new(dir)).context(format!("cannot watch {dir}"))?;
+        outlive_terminal();
+        thread::spawn(move || loop {
+            let mut changed = Changes::new();
+            let there = tree.read(None, &mut changed);
+            let sent = changes.send(Event::Changed(changed));
+            if !there || sent.is_err() {
+                let _ = changes.send(Event::Gone);
+                return;
+            }
+        });
+    }
     eprintln!("replaying the changes in {dir} on volume {key}");
 
     let mut replay: Option<Replay> = None;
@@ -607,6 +752,9 @@ pub fn main(cfg: &Config, wslc: &Wslc, args: &[String]) -> Result<i32> {
                 if !notifier.wanted(key) {
                     eprintln!("no running container uses volume {key}; stopping");
                     let _ = fs::remove_file(store.notify_pid_path(key));
+                    if drive {
+                        shares.release_drive(key, true);
+                    }
                     return Ok(0);
                 }
             }
@@ -663,6 +811,37 @@ mod tests {
              ~ src/a.js +/ src/new + src/new/b.js ~ src/new/b.js > src/saved.js .  "
         );
         assert_eq!(records(&set(&[("", "")])), b"!\0.\0.\0\0");
+    }
+
+    #[test]
+    fn windows_changes() {
+        let c = |l: &str| windows_change(l).map(|(p, c)| (p.to_string_lossy().into_owned(), c));
+        assert_eq!(
+            c("~ src\\a b.js\r"),
+            Some(("src/a b.js".into(), change("e")))
+        );
+        assert_eq!(
+            c("+/ node_modules"),
+            Some(("node_modules".into(), change("ncd")))
+        );
+        assert_eq!(c("+ node_modules\\p\\x.js"), None);
+        assert_eq!(c("- .git\\index.lock"), None);
+        assert_eq!(c(""), Some((String::new(), Change::default())));
+
+        // An editor's save: a.js is deleted, and a.tmp renamed to it.
+        let mut all = Changes::new();
+        for line in ["+ a.tmp", "~ a.tmp", "- a.js", "- a.tmp", "> a.js"] {
+            let (path, change) = windows_change(line).unwrap();
+            note(&mut all, path, change);
+        }
+        assert_eq!(records(&all), b">\0a.js\0.\0\0");
+    }
+
+    #[test]
+    fn encoded_commands() {
+        assert_eq!(encoded_command("ab"), "YQBiAA==");
+        assert_eq!(encoded_command("abc"), "YQBiAGMA");
+        assert_eq!(encoded_command("ç"), "5wA=");
     }
 
     /// Collect what `ops` change, as the watcher would.

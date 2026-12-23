@@ -25,6 +25,13 @@ printf '%s\n' "${WSLENV-}" >"$STUB_DIR/wslenv"
 cd "$STUB_DIR" || exit 1
 case "$*" in
   *"read -r -d"*) printf '%s' "${WSL_INTEROP-}" >watcher_interop; [ -e unused ] || cat >>notified ;;
+  # A Windows folder's share: the container that keeps it mounted, and what
+  # serves it in the runtime VM.
+  "run -d --name wslcr-windows-"*) if [ -e flaky ]; then rm flaky; exit 1; fi; touch holder ;;
+  *"docker inspect -f "*wslcr-windows-*) [ -e holder ] && echo "true /mnt/{t}" ;;
+  "remove -f wslcr-windows-"*) rm -f holder ;;
+  *"mount_from()"*) echo mounted 12345 ;;
+  *"echo down"*) echo down ;;
   *"mount -i -t nfs"*)
     [[ "$*" =~ volumes/([^/]+)/_data.*,port=([0-9]+) ]]
     echo ":/d /var/lib/docker/volumes/${BASH_REMATCH[1]}/_data nfs rw,vers=3,port=${BASH_REMATCH[2]} 0 0" >mounted
@@ -43,6 +50,17 @@ case "$*" in
   "system session run docker ps -aq --filter volume="*) cat users 2>/dev/null; true ;;
   *) exit "${STUB_EXIT:-0}" ;;
 esac
+"#;
+
+/// Windows PowerShell watching a folder: it saves the script it was given
+/// (`-EncodedCommand`) as $STUB_DIR/watch.ps1, and tells of the changes written
+/// to $STUB_DIR/fsw until its stdin ends.
+const STUB_POWERSHELL: &str = r#"#!/usr/bin/env bash
+[ "$3" = -EncodedCommand ] || exit 1
+printf '%s' "$4" | base64 -d | iconv -f UTF-16LE -t UTF-8 >"$STUB_DIR/watch.ps1"
+tail -n +1 -F "$STUB_DIR/fsw" 2>/dev/null &
+cat >/dev/null
+kill $!
 "#;
 
 /// WSL's `wslpath -w`, for machines without WSL: `/mnt/c/...` is `C:\...`,
@@ -117,6 +135,7 @@ impl Env {
         fs::create_dir_all(root.join("bin")).unwrap();
         write_exe(&root.join("wslc.exe"), STUB_WSLC);
         write_exe(&root.join("bin/wslpath"), STUB_WSLPATH);
+        write_exe(&root.join("bin/powershell.exe"), STUB_POWERSHELL);
         build_stub_unfsd(&root.join("unfsd"));
         let base_port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -943,6 +962,74 @@ fn read_only_shares_are_watched_unless_turned_off() {
         .unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(env.watcher(&key_for(&proj)).is_none());
+}
+
+#[test]
+fn windows_folders_can_be_served_in_the_runtime_vm() {
+    let Some(env) = Env::new("winshare") else {
+        return;
+    };
+    // The stub wslpath places $STUB_DRIVE on D:.
+    let drive = format!("{}/drive", env.proj());
+    let src = format!("{drive}/src");
+    fs::create_dir_all(&src).unwrap();
+    let run = |args: &[&str]| {
+        let o = env
+            .cmd(args)
+            .env("STUB_DRIVE", &drive)
+            .env("WSLC_REMOTE_NOTIFY_WINDOWS", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+    };
+    // wslc.exe may fail once, when it starts several containers.
+    fs::write(env.root.join("flaky"), "").unwrap();
+    run(&["run", "-d", "-v", &format!("{src}:/w"), "img"]);
+
+    // The container gets a volume, and another one keeps D:\\src mounted.
+    let calls = env.calls();
+    let key = calls
+        .last()
+        .unwrap()
+        .strip_prefix("run|-d|-v|")
+        .and_then(|c| c.strip_suffix(":/w|img"))
+        .unwrap()
+        .to_string();
+    assert!(key.starts_with("wslcr_") && key != key_for(&src), "{key}");
+    let holder = key.replace("wslcr_", "wslcr-windows-");
+    assert!(calls
+        .iter()
+        .any(|c| c.starts_with(&format!(r"run|-d|--name|{holder}|-v|D:\src:/dir|"))));
+    assert!(env.state(&key).unwrap().contains("DRIVE=1"));
+    assert_eq!(env.port(&key), "12345");
+
+    // What Windows tells of is replayed on the volume.
+    fs::write(env.root.join("fsw"), "+ a.js\r\n~ a.js\r\n- old\\b.js\r\n").unwrap();
+    assert!(env.notified(b"-\0old/b.js\0+\0a.js\0~\0a.js\0"));
+    let script = fs::read_to_string(env.root.join("watch.ps1")).unwrap();
+    assert!(script.starts_with("$dir = 'D:\\src'\n"), "{script}");
+
+    // Once no running container uses it, all of that is taken down, but not
+    // the volume; `start` brings it back.
+    let pid = env.watcher(&key).unwrap();
+    fs::write(env.root.join("unused"), "").unwrap();
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    sleep(Duration::from_millis(200));
+    run(&["exec", "web", "ls"]);
+    for _ in 0..50 {
+        if !env.root.join("holder").exists() {
+            break;
+        }
+        sleep(Duration::from_millis(100));
+    }
+    assert!(!env.root.join("holder").exists());
+    assert!(env.state(&key).is_some());
+    env.inspect(&format!("@c web\n@d false {key}\n"));
+    run(&["start", "web"]);
+    assert!(env.root.join("holder").exists());
+
+    run(&["volume", "rm", &key]);
+    assert!(!env.root.join("holder").exists() && env.state(&key).is_none());
 }
 
 #[test]

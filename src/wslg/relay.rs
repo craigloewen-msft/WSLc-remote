@@ -8,15 +8,18 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 
 use super::proxy::splice;
 use super::Wslg;
+use crate::compat;
 use crate::config::LOOPBACK;
 use crate::paths::make_temp_dir;
 use crate::ui::{Context, Result};
+use crate::wslc::Wslc;
 use crate::{bail, log};
 
 pub const RELAY_MODE: &str = "_wslg-relay";
@@ -117,20 +120,65 @@ pub fn elf_is_static(b: &[u8]) -> bool {
         .all(|o| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) != PT_INTERP)
 }
 
-impl Wslg<'_> {
-    /// This binary and its relay image tag.
-    fn relay_tag() -> Result<(Vec<u8>, String)> {
-        let exe = fs::read("/proc/self/exe").context("cannot read this program's binary")?;
-        let hash = sha1_smol::Sha1::from(&exe).digest().to_string();
-        let tag = format!("{IMAGE_REPO}:{}-{}", env!("CARGO_PKG_VERSION"), &hash[..12]);
-        Ok((exe, tag))
+/// This binary and the tag of its image.
+fn self_tag() -> Result<(Vec<u8>, String)> {
+    let exe = fs::read("/proc/self/exe").context("cannot read this program's binary")?;
+    let hash = sha1_smol::Sha1::from(&exe).digest().to_string();
+    let tag = format!("{IMAGE_REPO}:{}-{}", env!("CARGO_PKG_VERSION"), &hash[..12]);
+    Ok((exe, tag))
+}
+
+/// An image that only holds this exact binary, built if missing (its log in
+/// `log_dir`), for the containers that run it: the relay, and those of `drive`.
+pub fn self_image(wslc: &Wslc, log_dir: &Path) -> Result<String> {
+    let (exe, tag) = self_tag()?;
+    if wslc.session_quiet(["docker", "image", "inspect", tag.as_str()]) {
+        return Ok(tag);
+    }
+    if !elf_is_static(&exe) {
+        bail!(
+            "this wslc binary runs inside the runtime VM too, so it must be statically linked. \
+             Build it with: cargo build --release --target {}-unknown-linux-musl (install.sh does)",
+            std::env::consts::ARCH
+        );
     }
 
+    log!("building the image {tag} (one time, a few seconds)");
+    let ctx = make_temp_dir("wslc-remote-relay")?;
+    let built = (|| -> Result<bool> {
+        let bin = ctx.join("wslc");
+        fs::write(&bin, &exe)?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+        fs::write(
+            ctx.join("Dockerfile"),
+            format!("FROM scratch\nCOPY wslc /wslc\nENTRYPOINT [\"/wslc\", \"{RELAY_MODE}\"]\n"),
+        )?;
+        let log = File::create(log_dir.join("relay-build.log"))?;
+        let status = wslc
+            .command(["build", "-t", tag.as_str()])
+            // wslc.exe reads a Linux path as one on the drive it is run from.
+            .arg(compat::win_path(&ctx.to_string_lossy())?)
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .status()?;
+        Ok(status.success())
+    })();
+    let _ = fs::remove_dir_all(&ctx);
+    if !built? {
+        bail!(
+            "building the image {tag} failed (see {})",
+            log_dir.join("relay-build.log").display()
+        );
+    }
+    Ok(tag)
+}
+
+impl Wslg<'_> {
     /// The relay container's label value for the current ports and binary;
     /// a relay with any other value is stale.
     pub(super) fn relay_want(&self) -> Result<String> {
         let [x, p, w] = self.ports;
-        Ok(format!("{x},{p},{w},{}", Self::relay_tag()?.1))
+        Ok(format!("{x},{p},{w},{}", self_tag()?.1))
     }
 
     /// `docker inspect -f` format giving "RUNNING LABEL" for the relay.
@@ -147,59 +195,10 @@ impl Wslg<'_> {
             .map(|s| s.trim().to_string())
     }
 
-    /// The relay image for this exact binary, built if missing.
-    fn relay_image(&self) -> Result<String> {
-        let (exe, tag) = Self::relay_tag()?;
-        if !elf_is_static(&exe) {
-            bail!(
-                "the WSLg relay runs this wslc binary inside the runtime VM, so it must be statically linked. \
-                 Build it with: cargo build --release --target {}-unknown-linux-musl (install.sh does)",
-                std::env::consts::ARCH
-            );
-        }
-        if self
-            .wslc
-            .session_quiet(["docker", "image", "inspect", tag.as_str()])
-        {
-            return Ok(tag);
-        }
-
-        log!("WSLg: building the relay image {tag} (one time, a few seconds)");
-        let ctx = make_temp_dir("wslc-remote-relay")?;
-        let built = (|| -> Result<bool> {
-            let bin = ctx.join("wslc");
-            fs::write(&bin, &exe)?;
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
-            fs::write(
-                ctx.join("Dockerfile"),
-                format!(
-                    "FROM scratch\nCOPY wslc /wslc\nENTRYPOINT [\"/wslc\", \"{RELAY_MODE}\"]\n"
-                ),
-            )?;
-            let log = File::create(self.dir.join("relay-build.log"))?;
-            let status = self
-                .wslc
-                .command(["build", "-t", tag.as_str()])
-                .arg(&ctx)
-                .stdout(log.try_clone()?)
-                .stderr(log)
-                .status()?;
-            Ok(status.success())
-        })();
-        let _ = fs::remove_dir_all(&ctx);
-        if !built? {
-            bail!(
-                "building the WSLg relay image failed (see {})",
-                self.dir.join("relay-build.log").display()
-            );
-        }
-        Ok(tag)
-    }
-
     /// Make sure the relay container runs the current image with the current
     /// ports. It restarts with the runtime VM.
     pub(super) fn ensure_relay(&self) -> Result<()> {
-        let tag = self.relay_image()?;
+        let tag = self_image(self.wslc, &self.dir)?;
         let want = self.relay_want()?;
         if self.relay_state() == Some(format!("true {want}")) {
             return Ok(());

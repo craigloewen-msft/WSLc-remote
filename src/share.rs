@@ -244,7 +244,7 @@ impl<'a> Shares<'a> {
             data = volume_data(&vol),
             current = mount_test(s.port, ino),
             reach = reach_snippet(s.port),
-            opts = mount_opts(s.port),
+            opts = mount_opts(LOOPBACK, s.port),
             src = sh_quote(&format!(":{}", s.dir)),
         );
         if !self.wslc.sh_visible(&script) {
@@ -282,6 +282,7 @@ impl<'a> Shares<'a> {
             pid: Some(s.pid),
             ro,
             served: cur.served,
+            drive: false,
         };
         self.store.save(&vol, &share)?;
         log!("share ready: {} -> volume '{vol}'", s.dir);
@@ -310,6 +311,10 @@ impl<'a> Shares<'a> {
             return Ok(None);
         };
         require_dir(vol, &s.dir)?;
+        if s.drive {
+            let (_, port, remounted) = self.share_drive(&s.dir, s.ro)?;
+            return Ok(Some((port, remounted)));
+        }
         let (served, remounted) = self.share_served(&s.dir, s.ro)?;
         Ok(Some((served.port, remounted)))
     }
@@ -327,7 +332,8 @@ impl<'a> Shares<'a> {
             .keys()
             .into_iter()
             .filter_map(|k| Some((self.store.load(&k)?, k)))
-            .filter(|(s, k)| !s.volume.is_empty() && self.healthy(k, s).is_none())
+            // (One served in the runtime VM didn't stop with this distro.)
+            .filter(|(s, k)| !s.volume.is_empty() && !s.drive && self.healthy(k, s).is_none())
             .map(|(s, k)| (k, s))
             .collect();
         if dead.is_empty() {
@@ -414,6 +420,9 @@ impl<'a> Shares<'a> {
         let Some(s) = self.store.load(key) else {
             return;
         };
+        if s.drive {
+            self.release_drive(key, false);
+        }
         if let Some(pid) = self.live_pid(key, &s) {
             log!("stopping NFS server (pid {pid})");
             sys::terminate(pid);

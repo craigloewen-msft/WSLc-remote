@@ -34,6 +34,9 @@ pub struct Config {
     /// Pass changes made in this distro on to the containers' file watchers
     /// (see `notify`); off with WSLC_REMOTE_NOTIFY=0.
     pub notify: bool,
+    /// And those made to directories on a Windows drive, from Windows too (see
+    /// `drive`); on with WSLC_REMOTE_NOTIFY_WINDOWS=1.
+    pub notify_windows: bool,
 }
 
 fn var(name: &str) -> Option<OsString> {
@@ -83,9 +86,12 @@ impl Config {
             });
 
         let base_port = var("WSLC_REMOTE_BASE_PORT").map(|v| v.to_string_lossy().into_owned());
-        let notify = var("WSLC_REMOTE_NOTIFY").map_or(true, |v| {
-            !matches!(v.to_str(), Some("0" | "false" | "no" | "off"))
-        });
+        let on = |name, default| {
+            var(name).map_or(default, |v| {
+                !matches!(v.to_str(), Some("0" | "false" | "no" | "off"))
+            })
+        };
+        let notify = on("WSLC_REMOTE_NOTIFY", true);
         Ok(Config {
             wslc,
             unfsd,
@@ -93,6 +99,7 @@ impl Config {
             state_dir,
             base_port,
             notify,
+            notify_windows: notify && on("WSLC_REMOTE_NOTIFY_WINDOWS", false),
         })
     }
 

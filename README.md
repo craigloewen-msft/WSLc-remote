@@ -188,6 +188,21 @@ administrator and that terminal wasn't, or the other way round. Its log is
 it does nothing (`wslc _check` tells), and `install.sh` builds it again. Set `WSLC_REMOTE_NOTIFY=0`
 to turn it off, for example if your watchers poll.
 
+### Windows drives
+
+A directory on a Windows drive is bound by its Windows path (see [Usage](#usage)), so there is no
+NFS server in between to tell containers of changes, and nothing in Linux hears of one made from
+Windows. If you run a dev server on sources there, set `WSLC_REMOTE_NOTIFY_WINDOWS=1` for `run` and
+`create`. wslc-remote then puts its UNFS3 in between after all, but inside the runtime VM, on top of
+wslc's own mount of the directory, and Windows PowerShell's `FileSystemWatcher` tells it what
+changes, whether from Windows or from your distro. Containers hear of it as above, and the files
+aren't touched.
+
+It is off by default because the first use of each file takes about five times as long as with the
+direct bind (later ones are as fast or faster). While a running container uses such a share, a
+`wslcr-windows-...` container keeps the directory mounted, and a `powershell.exe` (about 70 MB)
+watches it. Both go away with the last container that uses it, and `start` brings them back.
+
 ## GUI apps (WSLg)
 
 Add `--wslg` to `run` or `create` and the container can show windows and play audio through WSLg,
@@ -261,6 +276,7 @@ apps on localhost.
 | `WSLC_REMOTE_STATE` | `~/.local/state/wslc-remote` | share state, logs, exports |
 | `WSLC_REMOTE_WSLG_PORT` | `12300` | first of the 3 ports used by `--wslg` (X11, PulseAudio, Wayland); give each distro its own |
 | `WSLC_REMOTE_NOTIFY` | `1` | `0` turns off the [change watchers](#file-change-notifications) of new and restarted shares |
+| `WSLC_REMOTE_NOTIFY_WINDOWS` | `0` | `1` passes changes to directories on a [Windows drive](#windows-drives) on too |
 
 The installer also takes `--dir DIR`, `--ref TAG` (a release tag; default `latest`) and
 `--skip-deps`.
@@ -300,7 +316,8 @@ The CLI tests in `tests/cli.rs` run the real binary against a stub `wslc.exe` an
 | `compat.rs` | docker's meaning for host files, missing sources, `-e NAME`, `--env-file` and `--cidfile`; Windows-drive directories bound by their Windows path |
 | `share.rs` | serves a directory and mounts it on a guest volume; reuse, teardown, reconciliation |
 | `nfs.rs`, `state.rs` | unfsd command line, volume names, ports; per-share state files |
-| `notify.rs` | a share's change watcher: inotify here, repeated in the runtime VM without touching the files |
+| `notify.rs` | change watchers: inotify here or `FileSystemWatcher` on Windows, repeated in the runtime VM without touching the files |
+| `drive.rs` | Windows-drive directories served in the runtime VM, for their change watchers |
 | `wslg/` | `--wslg`: distro-side bridges, the in-VM relay and its `FROM scratch` image |
 | `cmd/` | `run`, `start`/`restart`/`exec` (`lifecycle`), `volume`, `_check`, `_serve`/`_unserve`/`_served` |
 | `wslc.rs`, `sys.rs`, `paths.rs`, `ui.rs`, `config.rs` | helpers for wslc.exe, processes, paths, output, env |

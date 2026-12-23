@@ -76,7 +76,9 @@ Env: WSLC_REMOTE_BASE_PORT (default {base}), WSLC_REMOTE_STATE (default {state})
      WSLC_REMOTE_UNFSD (patched unfsd path), WSLC (path to the real wslc.exe),
      WSLC_REMOTE_WSLG_PORT (default 12300; --wslg uses it and the next two ports;
                             give each distro its own),
-     WSLC_REMOTE_NOTIFY (0 turns off passing changes on to file watchers)
+     WSLC_REMOTE_NOTIFY (0 turns off passing changes on to file watchers),
+     WSLC_REMOTE_NOTIFY_WINDOWS (1 passes on those to directories on a Windows
+                                 drive too, at some cost in speed)
 
 Examples:
   wslc _check                    # verify dependencies are installed

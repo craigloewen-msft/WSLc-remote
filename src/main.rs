@@ -24,6 +24,7 @@ mod args;
 mod cmd;
 mod compat;
 mod config;
+mod drive;
 mod nfs;
 mod notify;
 mod paths;
@@ -70,6 +71,7 @@ fn run(args: Vec<OsString>) -> Result<i32> {
         wslg::BRIDGE_MODE => return wslg::bridge_main(&strings(rest)?),
         wslg::RELAY_MODE => return wslg::relay_main(&strings(rest)?),
         wslg::PROBE_MODE => return wslg::probe_main(),
+        drive::HOLD_MODE => return drive::hold_main(),
         _ => {}
     }
 

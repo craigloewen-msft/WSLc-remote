@@ -30,7 +30,7 @@ UNFS3_VERSION="${WSLC_REMOTE_UNFS3_VERSION:-0.11.0}"
 # The patched unfsd the installer builds; `wslc` uses only this one (or WSLC_REMOTE_UNFSD).
 UNFSD_NAME="wslc-remote-unfsd"
 # In the binary since the last patch was added: one without it is built again.
-UNFSD_MARKER="wslc-remote: change notifications"
+UNFSD_MARKER="wslc-remote: change notifications, in the runtime VM too"
 
 # The installer is normally piped into bash, so its own source arrives on stdin.
 # Nothing below may read stdin.
@@ -317,7 +317,7 @@ static int has_group_id(struct svc_req *req, unsigned int gid)
 #ifdef NOTIFY_OPS
 /* install.sh looks for this in the binary (UNFSD_MARKER). */
 static const char notify_marker[] __attribute__ ((used)) =
-    "wslc-remote: change notifications";
+    "wslc-remote: change notifications, in the runtime VM too";
 
 /* Files as clients last left them: their watchers know of those changes. */
 static struct {
@@ -438,6 +438,16 @@ EOF
     -e 's/^\(.*post_op.*\.\([amc]\)time\.nseconds = \)0;$/\1buf.st_\2tim.tv_nsec;/' \
     "$src/attr.c" || return 1
   [[ "$(grep -c 'nseconds = .*\.st_[amc]tim\.tv_nsec;' "$src/attr.c")" == 5 ]] || return 1
+
+  # 5. A server next to its client. In the runtime VM (see src/drive.rs), the
+  #    kernel may write the client's pages back to get the memory unfsd asks
+  #    for, and so wait for unfsd itself. PR_SET_IO_FLUSHER rules that out. Only
+  #    root may set it, as unfsd is there.
+  sed -i \
+    -e 's/^#include <sys\/types\.h>$/&\n#include <sys\/prctl.h>/' \
+    -e 's/^        unfs3_svc_run();$/        prctl(57 \/* PR_SET_IO_FLUSHER *\/, 1, 0, 0, 0);\n&/' \
+    "$src/daemon.c" || return 1
+  [[ "$(grep -c 'prctl(57 ' "$src/daemon.c")" == 1 ]] || return 1
 }
 
 build_unfsd() {

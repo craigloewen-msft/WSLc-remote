@@ -95,7 +95,7 @@ pub fn serve(cfg: &Config, wslc: &Wslc, args: &[String]) -> Result<i32> {
             p = s.port,
             pid = s.pid
         );
-        println!("mount options: {}", mount_opts(s.port));
+        println!("mount options: {}", mount_opts(LOOPBACK, s.port));
     }
     Ok(0)
 }
@@ -143,6 +143,9 @@ pub fn served(cfg: &Config, wslc: &Wslc, args: &[String]) -> Result<i32> {
         let Some(s) = shares.store.load(&key) else {
             continue;
         };
+        if s.drive {
+            continue; // Not served here.
+        }
         let running = shares.healthy(&key, &s).is_some();
         let port = s.port.unwrap_or(0);
         if json {

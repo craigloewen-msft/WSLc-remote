@@ -110,7 +110,7 @@ fn probe_in(
         // notifications tells their sender that a missing name exists.
         let script = format!(
             "T=$(mktemp -d) || exit 1; mount -i -t nfs -o {opts} {src} \"$T\" || {{ rmdir \"$T\"; exit 1; }}; echo two >>\"$T/probe\"; rc=$?; setpriv --groups {NOTIFY_GROUP} test -e \"$T/.wslc-remote-notify\" && echo notify; umount -f \"$T\" 2>/dev/null || umount -l \"$T\"; rmdir \"$T\"; exit $rc",
-            opts = mount_opts(port),
+            opts = mount_opts(LOOPBACK, port),
             src = sh_quote(&format!(":{dir_s}")),
         );
         let out = wslc.session_output(["sh", "-c", script.as_str()]);

@@ -31,7 +31,23 @@ pub fn main(cfg: &Config, wslc: &Wslc, verb: &[&str], argv: &[String]) -> Result
                 return Ok(None);
             };
             let dir = match source {
-                BindSource::File(win) | BindSource::Drive { win, .. } => return Ok(Some(win)),
+                BindSource::File(win) => return Ok(Some(win)),
+                BindSource::Drive { win, .. } if !cfg.notify_windows => return Ok(Some(win)),
+                BindSource::Drive { dir, win } => {
+                    if lock.is_none() {
+                        lock = Some(shares.lock()?);
+                    }
+                    return Ok(Some(match shares.share_drive(&dir, ro) {
+                        Ok((vol, ..)) => {
+                            shared = true;
+                            vol
+                        }
+                        Err(e) => {
+                            warn!("{e}; binding {win} directly, so file watchers won't hear of changes made to it from outside the container");
+                            win
+                        }
+                    }));
+                }
                 BindSource::Dir(dir) => dir,
             };
             if lock.is_none() {
