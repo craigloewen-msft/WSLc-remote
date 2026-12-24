@@ -50,7 +50,13 @@ pub fn bind_source(src: &str, create: bool) -> Result<Option<BindSource>> {
     };
     match fs::metadata(&path) {
         Ok(m) if m.is_dir() => Ok(Some(dir_source(abs))),
-        Ok(m) if m.is_file() => Ok(Some(BindSource::File(win_path(&abs)?))),
+        Ok(m) if m.is_file() => {
+            let win = win_path(&abs)?;
+            if let Some(name) = windows_renames(&win) {
+                bail!("cannot bind {abs}: Windows would not open '{name}' by that name; rename it or bind its directory");
+            }
+            Ok(Some(BindSource::File(win)))
+        }
         Ok(m) => {
             let t = m.file_type();
             let kind = if t.is_socket() {
@@ -78,12 +84,72 @@ pub fn bind_source(src: &str, create: bool) -> Result<Option<BindSource>> {
 
 /// A directory on a Windows drive is bound by its Windows path (`C:\...`);
 /// any other one (in this distro, or one wslpath can't place) is served over
-/// NFS.
+/// NFS. So is one whose Windows path Windows would read as another directory
+/// (`src.` as `src`): only NFS is sure to reach the directory named.
 fn dir_source(abs: String) -> BindSource {
     match win_path(&abs) {
-        Ok(win) if is_drive_path(&win) => BindSource::Drive { dir: abs, win },
+        Ok(win) if is_drive_path(&win) => match windows_renames(&win) {
+            None => BindSource::Drive { dir: abs, win },
+            Some(name) => {
+                log!("serving {abs} over NFS: Windows would not open '{name}' by that name");
+                BindSource::Dir(abs)
+            }
+        },
         _ => BindSource::Dir(abs),
     }
+}
+
+/// The first name in Windows path WIN that Windows would not open as it is:
+/// it drops a final `.` or space, takes device names (`con`, `nul.txt`) for
+/// the device, and rejects some characters. None if every name is safe.
+/// Errs on the safe side; a false alarm only costs a native bind.
+fn windows_renames(win: &str) -> Option<&str> {
+    let rest = if is_drive_path(win) {
+        &win[3..]
+    } else if let Some(unc) = win.strip_prefix(r"\\") {
+        // Skip `server\share\`.
+        unc.splitn(3, ['\\', '/']).nth(2).unwrap_or("")
+    } else {
+        win
+    };
+    rest.split(['\\', '/'])
+        .filter(|n| !n.is_empty())
+        .find(|n| !windows_keeps(n))
+}
+
+fn windows_keeps(name: &str) -> bool {
+    if name.ends_with(['.', ' ']) {
+        return false;
+    }
+    if name
+        .chars()
+        .any(|c| c.is_ascii_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return false;
+    }
+    // A device name, whatever its case and extension (`Con .txt` too).
+    let base = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = base.to_ascii_uppercase();
+    let device = match upper.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => {
+            let mut cs = upper.chars();
+            let head: String = cs.by_ref().take(3).collect();
+            let digit = cs.next();
+            (head == "COM" || head == "LPT")
+                && cs.next().is_none()
+                && matches!(digit, Some('0'..='9' | '¹' | '²' | '³'))
+        }
+    };
+    !device
+}
+
+/// wslpath's output without its line ending. Nothing else is trimmed: a
+/// final space or U+00A0 there is part of the name.
+fn wslpath_stdout(out: &[u8]) -> String {
+    let s = String::from_utf8_lossy(out);
+    let s = s.strip_suffix('\n').unwrap_or(&s);
+    s.strip_suffix('\r').unwrap_or(s).to_string()
 }
 
 /// `C:\...` or `C:/...`.
@@ -111,7 +177,7 @@ pub fn win_path(p: &str) -> Result<String> {
         .arg(&abs)
         .output()
         .context("cannot run wslpath")?;
-    let win = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    let win = wslpath_stdout(&out.stdout);
     if !out.status.success() || win.is_empty() {
         bail!(
             "cannot translate {p} to a Windows path: {}",
@@ -305,6 +371,51 @@ mod tests {
         }
         assert!(is_drive_path(r"C:\") && is_drive_path("d:/x"));
         assert!(!is_drive_path(r"\\wsl.localhost\D\f") && !is_drive_path(r"\\server\share"));
+    }
+
+    #[test]
+    fn wslpath_output_loses_only_its_line_ending() {
+        assert_eq!(wslpath_stdout(b"C:\\x\n"), r"C:\x");
+        assert_eq!(wslpath_stdout(b"C:\\x\r\n"), r"C:\x");
+        for name in ["src ", "src.", "src\u{a0}", "src\t"] {
+            let p = format!(r"C:\p\{name}");
+            assert_eq!(wslpath_stdout(format!("{p}\n").as_bytes()), p, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn names_windows_would_open_differently() {
+        for (p, name) in [
+            (r"C:\p\src.", "src."),
+            (r"C:\p\src ", "src "),
+            (r"C:\p\a.\b", "a."),
+            (r"C:\p\...", "..."),
+            (r"C:\p\con", "con"),
+            (r"C:\p\Nul.txt", "Nul.txt"),
+            (r"C:\p\Con .x", "Con .x"),
+            (r"C:\p\COM1", "COM1"),
+            (r"C:\p\lpt²", "lpt²"),
+            (r"C:\p\conin$", "conin$"),
+            (r"C:\p\a:b", "a:b"),
+            ("C:\\p\\a\tb", "a\tb"),
+            (r"\\wsl.localhost\Test\x\f.", "f."),
+        ] {
+            assert_eq!(windows_renames(p), Some(name), "{p}");
+        }
+        for p in [
+            r"C:\",
+            r"C:\p\src",
+            "C:\\p\\src\u{a0}",
+            r"C:\p\a b",
+            r"C:\p\console",
+            r"C:\p\com10",
+            r"C:\p\.git",
+            r"C:\p\. ",
+            r"\\wsl.localhost\Test\x",
+            r"\\wsl.localhost\Test",
+        ] {
+            assert_eq!(windows_renames(p), None, "{p}");
+        }
     }
 
     #[test]

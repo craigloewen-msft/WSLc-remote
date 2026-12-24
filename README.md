@@ -72,11 +72,13 @@ and `--wslg` have to come before the image.
 
 A directory on a Windows drive (`/mnt/c/...`, or `$(pwd)` there) isn't served over NFS. wslc-remote
 gives wslc its Windows path (`C:\...`), and wslc shares it from Windows itself, as it does for
-`wslc run -v C:\...:/w`. Served from your distro, it would go through two shares, since `/mnt/c` is
+`wslc run -v 'C:\...:/w'`. Served from your distro, it would go through two shares, since `/mnt/c` is
 already one, and that is many times slower. Unlike under an NFS share, files there keep the owner
 and mode the container gives them, as with any Windows-path bind in wslc. What a root container
 creates (a file 644, a directory 755) is root's in your distro too, so changing it from the distro
-takes sudo. Windows programs aren't affected.
+takes sudo. Windows programs aren't affected. A folder whose name Windows would read differently
+(one ending in `.` or a space, or a device name such as `con`) is still served over NFS, so the
+bind never reaches a different folder; a file bind with such a name is refused.
 
 wslc.exe is a Windows program, so a few `run`/`create` options mean something else to it than to
 docker when it is started from WSL. wslc-remote gives them docker's meaning, so tools that run
