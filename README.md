@@ -70,6 +70,16 @@ Only options before the image are looked at: everything after it is the containe
 and is passed on untouched (`wslc run alpine grep -v foo` keeps its `-v`). So `-v`, `--mount`
 and `--wslg` have to come before the image.
 
+A directory on a Windows drive (`/mnt/c/...`, or `$(pwd)` there) isn't served over NFS. wslc-remote
+gives wslc its Windows path (`C:\...`), and wslc shares it from Windows itself, as it does for
+`wslc run -v 'C:\...:/w'`. Served from your distro, it would go through two shares, since `/mnt/c` is
+already one, and that is many times slower. Unlike under an NFS share, files there keep the owner
+and mode the container gives them, as with any Windows-path bind in wslc. What a root container
+creates (a file 644, a directory 755) is root's in your distro too, so changing it from the distro
+takes sudo. Windows programs aren't affected. A folder whose name Windows would read differently
+(one ending in `.` or a space, or a device name such as `con`) is still served over NFS, so the
+bind never reaches a different folder; a file bind with such a name is refused.
+
 wslc.exe is a Windows program, so a few `run`/`create` options mean something else to it than to
 docker when it is started from WSL. wslc-remote gives them docker's meaning, so tools that run
 `docker run ...` through a docker → wslc shim work unchanged:
@@ -259,7 +269,7 @@ The CLI tests in `tests/cli.rs` run the real binary against a stub `wslc.exe` an
 |---|---|
 | `main.rs` | dispatch: `[container] run`/`create`, `volume`, the `_` commands, and passthrough to `wslc.exe` |
 | `args.rs` | finds host binds in `-v`/`--volume`/`--mount` and `--wslg` before the image, and rewrites them (WSLg socket binds turn on `--wslg`) |
-| `compat.rs` | docker's meaning for host files, missing sources, `-e NAME`, `--env-file` and `--cidfile` |
+| `compat.rs` | docker's meaning for host files, missing sources, `-e NAME`, `--env-file` and `--cidfile`; Windows-drive directories bound by their Windows path |
 | `share.rs` | serves a directory and mounts it on a guest volume; reuse, teardown, reconciliation |
 | `nfs.rs`, `state.rs` | unfsd command line, volume names, ports; per-share state files |
 | `wslg/` | `--wslg`: distro-side bridges, the in-VM relay and its `FROM scratch` image |

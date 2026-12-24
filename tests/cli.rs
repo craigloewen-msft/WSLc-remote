@@ -24,7 +24,8 @@ case "$*" in
   *"mount -i -t nfs"*)
     [[ "$*" =~ volumes/([^/]+)/_data.*,port=([0-9]+) ]]
     echo ":/d /var/lib/docker/volumes/${BASH_REMATCH[1]}/_data nfs rw,vers=3,port=${BASH_REMATCH[2]} 0 0" >mounted
-    re=' :([^ ]+) "\$T"$'; [[ "$*" =~ $re ]] && stat -c %i "${BASH_REMATCH[1]}" >mounted_ino ;;
+    re=' :([^ ]+) "\$T"$'; rq=" ':([^']+)' \"\\\$T\"\$"
+    [[ "$*" =~ $re || "$*" =~ $rq ]] && stat -c %i "${BASH_REMATCH[1]}" >mounted_ino ;;
   *umount*) [ -z "$STUB_UMOUNT_FAIL" ] && rm -f mounted mounted_ino ;;
   *"stat --cached=never -c %i"*)
     re=',port=([0-9]+)\[.* = ([0-9]+) \]'
@@ -42,10 +43,14 @@ esac
 "#;
 
 /// WSL's `wslpath -w`, for machines without WSL: `/mnt/c/...` is `C:\...`,
-/// anything else is in a distro named Test.
+/// `$STUB_DRIVE/...` is `D:\...`, anything else is in a distro named Test.
 const STUB_WSLPATH: &str = r#"#!/usr/bin/env bash
 [ "$1" = -w ] || exit 1
-case "$2" in /mnt/c/*) p="C:${2#/mnt/c}" ;; *) p="//wsl.localhost/Test$2" ;; esac
+case "$2" in
+  /mnt/c/*) p="C:${2#/mnt/c}" ;;
+  "${STUB_DRIVE:-/-}"/*) p="D:${2#"$STUB_DRIVE"}" ;;
+  *) p="//wsl.localhost/Test$2" ;;
+esac
 printf '%s\n' "${p//\//\\}"
 "#;
 
@@ -449,6 +454,125 @@ fn files_and_missing_sources_are_bound_as_in_docker() {
     ]);
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("does not exist"), "{}", stderr(&o));
+}
+
+#[test]
+fn windows_drive_directories_are_bound_by_their_windows_path() {
+    let Some(env) = Env::new("drive") else {
+        return;
+    };
+    let proj = env.proj();
+    // The stub wslpath places everything under STUB_DRIVE on drive D:.
+    let drive = format!("{proj}/drive");
+    fs::create_dir_all(format!("{drive}/src")).unwrap();
+    fs::create_dir_all(format!("{drive}/m")).unwrap();
+    fs::create_dir_all(format!("{proj}/here")).unwrap();
+
+    let o = env
+        .cmd(&[
+            "run",
+            "-v",
+            &format!("{drive}/src:/w:ro"),
+            "--mount",
+            &format!("type=bind,src={drive}/m,dst=/m,readonly"),
+            "-v",
+            &format!("{drive}/new dir:/n"),
+            "-v",
+            &format!("{proj}/here:/h"),
+            "img",
+        ])
+        .env("STUB_DRIVE", &drive)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    // A missing -v source is still created first.
+    assert!(Path::new(&format!("{drive}/new dir")).is_dir());
+    let here = key_for(&format!("{proj}/here"));
+    assert_eq!(
+        env.calls().last().unwrap(),
+        &format!(r"run|-v|D:\src:/w:ro|-v|D:\m:/m:ro|-v|D:\new dir:/n|-v|{here}:/h|img")
+    );
+    // Only the distro directory got a share.
+    let shares: Vec<_> = fs::read_dir(env.root.join("state/shares"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".env"))
+        .collect();
+    assert_eq!(shares, [format!("{here}.env")]);
+}
+
+#[test]
+fn drive_names_windows_would_change_stay_on_nfs() {
+    let Some(env) = Env::new("drive-names") else {
+        return;
+    };
+    let proj = env.proj();
+    let drive = format!("{proj}/drive");
+    // Siblings Windows would tell apart only by their last character:
+    // it drops a final '.' or ' ' (so both would open `src`), but keeps a
+    // final U+00A0.
+    let names = ["src", "src.", "src ", "src\u{a0}"];
+    for n in names {
+        fs::create_dir_all(format!("{drive}/{n}")).unwrap();
+        fs::write(format!("{drive}/{n}/marker"), n).unwrap();
+    }
+    let specs: Vec<String> = names
+        .iter()
+        .zip(["/a", "/b", "/c", "/d"])
+        .map(|(n, dst)| format!("{drive}/{n}:{dst}"))
+        .collect();
+    let mut args = vec!["run"];
+    for s in &specs {
+        args.extend(["-v", s.as_str()]);
+    }
+    args.push("img");
+
+    let o = env.cmd(&args).env("STUB_DRIVE", &drive).output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let dot = key_for(&format!("{drive}/src."));
+    let space = key_for(&format!("{drive}/src "));
+    // `src` and `src`+U+00A0 are bound natively, by their whole names;
+    // `src.` and `src ` are served over NFS, each from its own directory.
+    assert_eq!(
+        env.calls().last().unwrap(),
+        &format!("run|-v|D:\\src:/a|-v|{dot}:/b|-v|{space}:/c|-v|D:\\src\u{a0}:/d|img")
+    );
+    let mut shares: Vec<_> = fs::read_dir(env.root.join("state/shares"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".env"))
+        .collect();
+    shares.sort();
+    let mut want = [format!("{dot}.env"), format!("{space}.env")];
+    want.sort();
+    assert_eq!(shares, want);
+}
+
+#[test]
+fn drive_files_windows_would_rename_are_refused() {
+    let Some(env) = Env::new("drive-file-names") else {
+        return;
+    };
+    let proj = env.proj();
+    let drive = format!("{proj}/drive");
+    fs::create_dir_all(&drive).unwrap();
+    // Windows would open `f`, a different file, for `f.`.
+    fs::write(format!("{drive}/f"), "f").unwrap();
+    fs::write(format!("{drive}/f."), "f.").unwrap();
+    let o = env
+        .cmd(&["run", "-v", &format!("{drive}/f.:/f"), "img"])
+        .env("STUB_DRIVE", &drive)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("would not open"), "{}", stderr(&o));
+    assert!(
+        !env.calls().iter().any(|c| c.starts_with("run|")),
+        "{:?}",
+        env.calls()
+    );
 }
 
 #[test]
