@@ -44,6 +44,10 @@ from a clone: it builds the clone with `cargo` (see [Development](#development))
   the file. The installer patches UNFS3 to truncate only when the client asks for size 0,
   as RFC 1813 says. `wslc _check` tests for this.
 
+  Another patch makes UNFS3 report and set file times in full. Stock UNFS3 uses whole
+  seconds, so a container that has read a file misses a second save, at the same size,
+  within the same second.
+
 ## Usage
 
 Anything you'd run with `wslc`:

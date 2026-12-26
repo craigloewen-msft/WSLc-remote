@@ -29,6 +29,9 @@ BIN_NAME="wslc"
 UNFS3_VERSION="${WSLC_REMOTE_UNFS3_VERSION:-0.11.0}"
 # The patched unfsd the installer builds; `wslc` uses only this one (or WSLC_REMOTE_UNFSD).
 UNFSD_NAME="wslc-remote-unfsd"
+# In what that unfsd prints for -h. The installer builds one without it again, so
+# raise the number when patch_unfs3_source changes.
+UNFSD_PATCHES="(wslc-remote patches 2)"
 
 # The installer is normally piped into bash, so its own source arrives on stdin.
 # Nothing below may read stdin.
@@ -284,6 +287,37 @@ patch_unfs3_source() {
             sock = socket(PF_INET, SOCK_STREAM, 0);\
     }' \
     "$src/daemon.c" || return 1
+
+  # 3. File times in full. UNFS3 reports and sets whole seconds, so a client that
+  #    has read a file misses that it was written again, at the same size, within
+  #    the second. Reporting alone won't do: a `touch` cut down to the second would
+  #    then leave a file older than one written just before it.
+  sed -i \
+    -e 's/^\(.*pre_op.*\.\([mc]\)time\.nseconds = \)0;$/\1st_cache.st_\2tim.tv_nsec;/' \
+    -e 's/^\(.*post_op.*\.\([amc]\)time\.nseconds = \)0;$/\1buf.st_\2tim.tv_nsec;/' \
+    -e '/^static nfsstat3 set_time(/,/^}/c\
+static nfsstat3 set_time(const char *path, backend_statstruct buf, sattr3 new)\
+{\
+    struct timespec stamps[2] = {\
+        { new.atime.set_atime_u.atime.seconds, new.atime.set_atime_u.atime.nseconds },\
+        { new.mtime.set_mtime_u.mtime.seconds, new.mtime.set_mtime_u.mtime.nseconds }\
+    };\
+\
+    if (new.atime.set_it != SET_TO_CLIENT_TIME)\
+        stamps[0].tv_nsec = new.atime.set_it == DONT_CHANGE ? UTIME_OMIT : UTIME_NOW;\
+    if (new.mtime.set_it != SET_TO_CLIENT_TIME)\
+        stamps[1].tv_nsec = new.mtime.set_it == DONT_CHANGE ? UTIME_OMIT : UTIME_NOW;\
+    if (utimensat(AT_FDCWD, path, stamps, AT_SYMLINK_NOFOLLOW) == -1)\
+        return setattr_err();\
+    return NFS3_OK;\
+}' \
+    "$src/attr.c" || return 1
+  [[ "$(grep -c 'nseconds = .*\.st_[amc]tim\.tv_nsec;' "$src/attr.c")" == 5 ]] || return 1
+  grep -q 'utimensat(AT_FDCWD, path' "$src/attr.c" || return 1
+
+  sed -i "s/^\(#define UNFS_NAME \"UNFS3 unfsd \" PACKAGE_VERSION \" \)/\1$UNFSD_PATCHES /" \
+    "$src/daemon.c" || return 1
+  grep -qF "$UNFSD_PATCHES" "$src/daemon.c" || return 1
 }
 
 build_unfsd() {
@@ -325,8 +359,11 @@ build_unfsd() {
 UNFSD_OK=1
 if [[ "$SKIP_DEPS" == 1 ]]; then
   info "skipping dependency check (--skip-deps)"
-elif [[ -x "$UNFSD_PATH" ]]; then
+elif [[ "$("$UNFSD_PATH" -h 2>/dev/null)" == *"$UNFSD_PATCHES"* ]]; then
   info "found $UNFSD_PATH"
+elif [[ -x "$UNFSD_PATH" ]]; then
+  info "$UNFSD_PATH lacks patches of this version: building it again"
+  build_unfsd || warn "keeping the old $UNFSD_PATH"
 elif ! build_unfsd; then
   # build_unfsd already explained why.
   UNFSD_OK=0
